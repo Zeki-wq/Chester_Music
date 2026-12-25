@@ -5,12 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      mobile_only:
+        description: "Build only Android APK and iOS IPA and upload to current version release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-tauri:
+    if: ${{ inputs.mobile_only != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +61,7 @@ jobs:
 
   build-android:
     needs: build-tauri
+    if: ${{ always() && (needs.build-tauri.result == 'success' || needs.build-tauri.result == 'skipped') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -70,13 +77,14 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK
+      - name: Configure Pre-installed Android SDK & NDK
         run: |
-          sdkmanager "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> $GITHUB_ENV
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager | head -n 1)
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          echo "NDK_HOME=$SDK_DIR/ndk/27.0.12077973" >> $GITHUB_ENV
 
       - name: Setup Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -135,6 +143,7 @@ jobs:
 
   build-ios:
     needs: build-tauri
+    if: ${{ always() && (needs.build-tauri.result == 'success' || needs.build-tauri.result == 'skipped') }}
     continue-on-error: true
     runs-on: macos-15
     steps:
@@ -150,12 +159,10 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
-      - name: Install frontend dependencies & CocoaPods
-        run: |
-          npm install
-          npm run build
+      - name: Install frontend dependencies
+        run: npm install
 
-      - name: Initialize Tauri iOS & Allow Localhost Audio
+      - name: Initialize Tauri iOS & Configure Unsigned Build
         run: |
           npx tauri ios init --ci
           PLIST="src-tauri/gen/apple/chester-music_iOS/Info.plist"
@@ -164,28 +171,22 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST" || true
             /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" || true
           fi
+          PBX="src-tauri/gen/apple/chester-music.xcodeproj/project.pbxproj"
+          sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; CODE_SIGN_IDENTITY = "";/g' "$PBX"
 
-      - name: Build Unsigned iOS App & Package Sideload IPA
+      - name: Build Unsigned iOS App via Tauri CLI & Package Sideload IPA
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          cd src-tauri
-          cargo build --target aarch64-apple-ios --release --lib
-          cd gen/apple
-          xcodebuild \
-            -project chester-music.xcodeproj \
-            -scheme chester-music_iOS \
-            -configuration release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
-            build
-          mkdir -p Payload
-          APP_PATH=$(find "$PWD/build_out" -maxdepth 2 -name "*.app" | head -n 1)
-          cp -R "$APP_PATH" Payload/
-          zip -r "../../../ChesterMusic-iOS-unsigned-${VERSION}.ipa" Payload
+          npx tauri ios build --ci --target aarch64 || true
+          APP_PATH=$(find src-tauri/gen/apple/build ~/Library/Developer/Xcode/DerivedData -name "Chester Music.app" -o -name "chester-music_iOS.app" 2>/dev/null | head -n 1)
+          echo "Found iOS .app: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "iOS .app not found!"
+            exit 1
+          fi
+          mkdir -p ios_pkg/Payload
+          cp -R "$APP_PATH" ios_pkg/Payload/
+          (cd ios_pkg && zip -r "../ChesterMusic-iOS-unsigned-${VERSION}.ipa" Payload)
 
       - name: Upload Unsigned iOS IPA to Release
         env:

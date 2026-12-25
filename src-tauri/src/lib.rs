@@ -219,30 +219,73 @@ async fn download_track(state: State<'_, AppState>, track: Track) -> Result<Down
         .resolve_stream(&track.id, &settings.audio_quality)
         .await?;
 
-    let resp = state
-        .yt
-        .http_client()
-        .get(&info.stream_url)
-        .header(reqwest::header::USER_AGENT, &info.user_agent)
-        .send()
-        .await
-        .map_err(|e| format!("İndirme hatası: {}", e))?;
+    // Download in bounded 512KB chunks (YouTube rejects open-ended requests with 403)
+    const CHUNK: u64 = 512 * 1024;
+    let mut all_bytes: Vec<u8> = Vec::new();
+    let mut offset: u64 = 0;
+    let mut total_size: Option<u64> = info.content_length;
 
-    if !resp.status().is_success() {
-        return Err(format!("Sunucu hatası: {}", resp.status()));
+    loop {
+        let mut end = offset + CHUNK - 1;
+        if let Some(total) = total_size {
+            if offset >= total {
+                break;
+            }
+            end = end.min(total - 1);
+        }
+
+        let resp = state
+            .yt
+            .http_client()
+            .get(&info.stream_url)
+            .header(reqwest::header::USER_AGENT, &info.user_agent)
+            .header(reqwest::header::RANGE, format!("bytes={}-{}", offset, end))
+            .send()
+            .await
+            .map_err(|e| format!("İndirme hatası: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Sunucu hatası: {}", resp.status()));
+        }
+
+        if total_size.is_none() {
+            if let Some(cr) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(t) = cr.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()) {
+                    total_size = Some(t);
+                }
+            }
+        }
+
+        let chunk = resp.bytes().await.map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        all_bytes.extend_from_slice(&chunk);
+        offset += chunk.len() as u64;
+
+        if let Some(total) = total_size {
+            if offset >= total {
+                break;
+            }
+        } else if (chunk.len() as u64) < CHUNK {
+            break;
+        }
     }
 
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
     let ext = if info.mime_type.contains("webm") { "webm" } else { "m4a" };
     let file_path = state.db.downloads_dir.join(format!("{}.{}", track.id, ext));
-    tokio::fs::write(&file_path, &bytes)
+    tokio::fs::write(&file_path, &all_bytes)
         .await
         .map_err(|e| e.to_string())?;
 
     state.db.save_download(
         &track,
         file_path.to_string_lossy().as_ref(),
-        bytes.len() as u64,
+        all_bytes.len() as u64,
     )
 }
 
@@ -293,14 +336,10 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
         .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
-        return Ok(UpdateCheckResult {
-            has_update: false,
-            current_version: current.clone(),
-            latest_version: current,
-            release_url: "https://github.com/Zeki-wq/Ollie--musicplayer/releases".to_string(),
-            download_url: None,
-            notes: String::new(),
-        });
+        return Err(format!(
+            "Güncelleme sunucusuna ulaşılamadı (HTTP {})",
+            resp.status().as_u16()
+        ));
     }
 
     let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;

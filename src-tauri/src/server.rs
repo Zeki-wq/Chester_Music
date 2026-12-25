@@ -189,8 +189,11 @@ async fn stream_audio(
         }
     }
 
-    // 2) Otherwise stream from YouTube with matching client User-Agent (auto-retry once on 403)
+    // 2) Otherwise stream from YouTube in bounded 512KB chunks (YouTube rejects open-ended `bytes=0-` with 403)
     let quality = q.quality.unwrap_or_else(|| "normal".to_string());
+    let (req_start, req_end) = parse_range_header(headers.get(header::RANGE));
+    const CHUNK_SIZE: u64 = 512 * 1024;
+
     let mut attempt = 0;
     let (stream_info, upstream) = loop {
         let info = match state.yt.resolve_stream(&video_id, &quality).await {
@@ -204,14 +207,31 @@ async fn stream_audio(
             }
         };
 
-        let mut req = state
+        let mut end = match req_end {
+            Some(e) if e >= req_start => e.min(req_start + CHUNK_SIZE - 1),
+            _ => req_start + CHUNK_SIZE - 1,
+        };
+        if let Some(total) = info.content_length {
+            if total > 0 {
+                if req_start >= total {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+                }
+                end = end.min(total - 1);
+            }
+        }
+
+        let bounded_range = format!("bytes={}-{}", req_start, end);
+        let req = state
             .yt
             .http_client()
             .get(&info.stream_url)
-            .header(header::USER_AGENT, &info.user_agent);
-        if let Some(range) = headers.get(header::RANGE) {
-            req = req.header(header::RANGE, range);
-        }
+            .header(header::USER_AGENT, &info.user_agent)
+            .header(header::RANGE, bounded_range);
 
         match req.send().await {
             Ok(r) if (r.status().as_u16() == 403 || r.status().as_u16() == 410) && attempt == 0 => {
@@ -252,6 +272,20 @@ async fn stream_audio(
     resp_builder.body(body).unwrap_or_else(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response()
     })
+}
+
+fn parse_range_header(val: Option<&axum::http::HeaderValue>) -> (u64, Option<u64>) {
+    let Some(s) = val.and_then(|v| v.to_str().ok()) else {
+        return (0, None);
+    };
+    let Some(rest) = s.strip_prefix("bytes=") else {
+        return (0, None);
+    };
+    let first_range = rest.split(',').next().unwrap_or("");
+    let mut parts = first_range.split('-');
+    let start = parts.next().and_then(|p| p.trim().parse::<u64>().ok()).unwrap_or(0);
+    let end = parts.next().and_then(|p| p.trim().parse::<u64>().ok());
+    (start, end)
 }
 
 async fn ws_handler(

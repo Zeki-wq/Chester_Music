@@ -1793,7 +1793,7 @@
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v3.4.0</div>
+                <div class="s-label">Chester Music v3.4.1</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}

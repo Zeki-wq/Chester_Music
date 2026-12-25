@@ -101,8 +101,15 @@
   let searchInputEl: HTMLInputElement | undefined;
   let searchQuery = $state("");
   let searchTracks = $state<Track[]>([]);
+  let searchPlaylists = $state<HomeCard[]>([]);
   let searchLoading = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let moodTracks = $state<Track[]>([]);
+  let moodPlaylists = $state<HomeCard[]>([]);
+  let moodLoading = $state(false);
+  let homeRecommended = $state<Track[]>([]);
+  let homeTopPreview = $state<Track[]>([]);
 
   let activePlaylistTracks = $state<Track[]>([]);
   let playlistLoading = $state(false);
@@ -170,7 +177,35 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let ctxMenu = $state<{ x: number; y: number; track: Track } | null>(null);
 
-  const MOODS = ["Tümü", "Pop", "Türkçe Rap", "Rock", "Chill", "Enerjik"];
+  interface MoodDef {
+    id: string;
+    label: string;
+    query: string;
+    desc: string;
+    tint: string;
+    featured?: boolean;
+  }
+
+  const MOODS: MoodDef[] = [
+    { id: "Tümü", label: "Tümü", query: "", desc: "", tint: "#C9A227" },
+    { id: "Enerjik", label: "Enerjik", query: "enerjik motivasyon hit müzik", desc: "Günü yükselten yüksek tempolu seçkiler", tint: "#D97706", featured: true },
+    { id: "Gece Sürüşü", label: "Gece Sürüşü", query: "night drive synthwave türkçe gece sürüşü", desc: "Gece yollarına yakışan atmosferik ritimler", tint: "#4F46E5", featured: true },
+    { id: "Odaklan", label: "Odaklan", query: "focus deep work instrumental lo-fi", desc: "Çalışırken ve kod yazarken dikkat dağıtmayan sesler", tint: "#0D9488", featured: true },
+    { id: "Antrenman", label: "Antrenman", query: "gym workout phonk trap enerji", desc: "Spor ve yüksek tempo için sert beat'ler", tint: "#DC2626", featured: true },
+    { id: "Rahatla", label: "Rahatla", query: "chill acoustic sakin rahatlatıcı müzik", desc: "Günün yorgunluğunu atan yumuşak melodiler", tint: "#059669", featured: true },
+    { id: "Hüzünlü", label: "Hüzünlü", query: "türkçe duygusal slow hüzünlü şarkılar", desc: "Derin ve duygusal Türkçe slow parçalar", tint: "#6366F1", featured: true },
+    { id: "Türkçe Rap", label: "Türkçe Rap", query: "türkçe rap trap yeni hitler", desc: "Güncel Türkçe Rap ve Hip-Hop sahnesi", tint: "#B45309", featured: true },
+    { id: "90'lar", label: "90'lar Türkçe", query: "90lar türkçe pop nostalji klasikler", desc: "Unutulmayan 90'lar Türkçe pop klasikleri", tint: "#BE185D", featured: true },
+    { id: "Türkçe Pop", label: "Türkçe Pop", query: "türkçe pop 2025 2026 hit şarkılar", desc: "En güncel Türkçe Pop hitleri", tint: "#CA8A04" },
+    { id: "Anadolu Rock", label: "Anadolu Rock", query: "türkçe rock anadolu rock klasikleri", desc: "Efsane ve modern Türkçe Rock seçkisi", tint: "#9A3412" },
+    { id: "Arabesk", label: "Arabesk", query: "arabesk damar en sevilen şarkılar", desc: "Klasik ve modern arabesk parçalar", tint: "#7C2D12" },
+    { id: "Lo-Fi", label: "Lo-Fi", query: "lofi hip hop beats chill study", desc: "Sakin Lo-Fi beat'ler", tint: "#0F766E" },
+    { id: "Elektronik", label: "Elektronik / Phonk", query: "electronic house phonk club mix", desc: "Elektronik, House ve Phonk seçkileri", tint: "#4338CA" },
+    { id: "Parti", label: "Parti", query: "party club dance hits 2025", desc: "Ortamı hareketlendiren dans ve parti hitleri", tint: "#DB2777" },
+    { id: "Yabancı Hit", label: "Yabancı Hit", query: "global top hits pop english 2025", desc: "Dünya listelerindeki en popüler yabancı parçalar", tint: "#2563EB" },
+  ];
+
+  let activeMoodDef = $derived(MOODS.find((m) => m.id === activeMood) ?? MOODS[0]);
   const THEME_PRESETS = [
     { name: "Obsidyen & Altın", bg: "#0A0B0D", accent: "#C9A227" },
     { name: "Saf Siyah & Zümrüt", bg: "#060807", accent: "#1DB954" },
@@ -471,8 +506,10 @@
       try {
         const res = await api.searchMusic(searchQuery);
         searchTracks = res.tracks;
+        searchPlaylists = res.playlists;
       } catch {
         searchTracks = [];
+        searchPlaylists = [];
       } finally {
         searchLoading = false;
       }
@@ -493,7 +530,6 @@
       chartSections = chartsRes[1];
       newReleaseSections = newRes;
 
-      // Personalized recommendations from most recent track or top chart track
       const seedId = history[0]?.id || chartTracks[0]?.id;
       if (seedId) {
         recommendedTracks = await api.getRadioQueue(seedId).catch(() => []);
@@ -504,14 +540,28 @@
     }
   }
 
-  function selectMood(mood: string) {
-    activeMood = mood;
-    if (mood === "Tümü") {
-      view = { type: "home" };
+  async function selectMood(moodId: string) {
+    activeMood = moodId;
+    view = { type: "home" };
+    if (moodId === "Tümü") {
+      moodTracks = [];
+      moodPlaylists = [];
       return;
     }
-    searchQuery = `${mood} müzik`;
-    onSearchInput();
+    const def = MOODS.find((m) => m.id === moodId);
+    if (!def) return;
+    moodLoading = true;
+    moodTracks = [];
+    moodPlaylists = [];
+    try {
+      const res = await api.searchMusic(def.query);
+      moodTracks = res.tracks;
+      moodPlaylists = res.playlists;
+    } catch {
+      showToast("Kategori yüklenemedi");
+    } finally {
+      moodLoading = false;
+    }
   }
 
   async function openPlaylist(pl: { id: string; name: string; thumbnail: string; isLocal: boolean }) {
@@ -676,6 +726,21 @@
       .then((sections) => (homeSections = sections))
       .catch(() => {})
       .finally(() => (homeLoading = false));
+
+    // Populate live Top 50 preview & personalized recommendations on Home
+    api
+      .getCharts()
+      .then(([tracks]) => {
+        homeTopPreview = tracks.slice(0, 10);
+        const seed = hist[0]?.id || liked[0]?.id || tracks[0]?.id;
+        if (seed) {
+          api
+            .getRadioQueue(seed)
+            .then((rec) => (homeRecommended = rec.slice(0, 12)))
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
 
     listen<any>("remote-command", (event) => {
       const cmd = event.payload;
@@ -843,67 +908,239 @@
             <h1 class="greeting">{getGreeting()}</h1>
             <div class="mood-bar">
               {#each MOODS as m}
-                <button class="mood-chip" class:active={activeMood === m} onclick={() => selectMood(m)}>{m}</button>
+                <button class="mood-chip" class:active={activeMood === m.id} onclick={() => selectMood(m.id)}>
+                  {m.label}
+                </button>
               {/each}
             </div>
           </div>
 
-          {#if history.length > 0}
-            <div class="quick-grid">
-              {#each history.slice(0, 6) as track}
-                <div
-                  class="quick-card"
-                  role="button"
-                  tabindex="0"
-                  onclick={() => playTrack(track, history, history.indexOf(track))}
-                  oncontextmenu={(e) => openContextMenu(e, track)}
-                >
-                  <img src={track.thumbnail} alt="" class="quick-img" loading="lazy" />
-                  <div class="quick-text">
-                    <div class="truncate quick-title">{track.title}</div>
-                    <div class="truncate quick-sub">{track.artist}</div>
-                  </div>
-                  <div class="quick-play"><Play size={16} fill="currentColor" /></div>
-                </div>
-              {/each}
+          {#if activeMood !== "Tümü"}
+            <div class="mood-banner" style="--mood-tint: {activeMoodDef.tint}">
+              <div>
+                <span class="hero-tag">RUH HALİ & TÜR</span>
+                <h2>{activeMoodDef.label}</h2>
+                <p>{activeMoodDef.desc}</p>
+              </div>
+              <div class="hero-btns">
+                {#if moodTracks.length > 0}
+                  <button class="primary-play" onclick={() => playTrack(moodTracks[0], moodTracks, 0)}>
+                    <Play size={18} fill="currentColor" /> Tümünü Çal
+                  </button>
+                {/if}
+                <button class="ghost-btn" onclick={() => selectMood("Tümü")}>Tümü</button>
+              </div>
             </div>
-          {/if}
 
-          {#if homeLoading}
-            <div class="muted-state">Müzikler yükleniyor...</div>
+            {#if moodLoading}
+              <div class="muted-state">{activeMoodDef.label} seçkisi hazırlanıyor...</div>
+            {:else}
+              {#if moodPlaylists.length > 0}
+                <section class="shelf">
+                  <h2>Öne Çıkan Çalma Listeleri</h2>
+                  <div class="card-row">
+                    {#each moodPlaylists as card}
+                      <div class="music-card" role="button" tabindex="0" onclick={() => openCard(card)}>
+                        <div class="card-art-wrap">
+                          <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                          <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                        </div>
+                        <div class="truncate card-title">{card.title}</div>
+                        <div class="truncate card-sub">{card.subtitle}</div>
+                      </div>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              {#if moodTracks.length > 0}
+                <section class="shelf">
+                  <h2>Seçilen Şarkılar</h2>
+                  <div class="track-table">
+                    <div class="track-head">
+                      <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+                    </div>
+                    {#each moodTracks as track, i}
+                      <div
+                        class="track-row"
+                        class:playing={currentTrack?.id === track.id}
+                        role="button"
+                        tabindex="0"
+                        onclick={() => playTrack(track, moodTracks, i)}
+                        oncontextmenu={(e) => openContextMenu(e, track)}
+                      >
+                        <span class="idx">{i + 1}</span>
+                        <div class="track-main">
+                          <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
+                          <div class="track-text">
+                            <div class="truncate row-title">{track.title}</div>
+                            <div class="truncate row-artist">{track.artist}</div>
+                          </div>
+                        </div>
+                        <span class="truncate row-album">{track.album || "—"}</span>
+                        <div class="row-actions">
+                          <button
+                            class="mini-act"
+                            class:done={downloadedSet.has(track.id)}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              handleDownloadTrack(track);
+                            }}
+                          >
+                            {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                          </button>
+                          <button
+                            class="mini-act"
+                            class:liked={likedSet.has(track.id)}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              toggleLikeTrack(track);
+                            }}
+                          >
+                            <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
+                          </button>
+                          <span class="row-dur">{formatTime(track.durationSec)}</span>
+                          <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
+                            <MoreHorizontal size={16} />
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+            {/if}
           {:else}
-            {#each homeSections as section}
+            {#if history.length > 0}
+              <div class="quick-grid">
+                {#each history.slice(0, 6) as track}
+                  <div
+                    class="quick-card"
+                    role="button"
+                    tabindex="0"
+                    onclick={() => playTrack(track, history, history.indexOf(track))}
+                    oncontextmenu={(e) => openContextMenu(e, track)}
+                  >
+                    <img src={track.thumbnail} alt="" class="quick-img" loading="lazy" />
+                    <div class="quick-text">
+                      <div class="truncate quick-title">{track.title}</div>
+                      <div class="truncate quick-sub">{track.artist}</div>
+                    </div>
+                    <div class="quick-play"><Play size={16} fill="currentColor" /></div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            <!-- Mood & Genre Tiles -->
+            <section class="shelf">
+              <h2>Ruh Haline Göre Dinle</h2>
+              <div class="mood-tiles">
+                {#each MOODS.filter((m) => m.featured) as m}
+                  <button class="mood-tile" style="--tile-tint: {m.tint}" onclick={() => selectMood(m.id)}>
+                    <span class="tile-bar"></span>
+                    <div class="tile-body">
+                      <div class="tile-title">{m.label}</div>
+                      <div class="truncate tile-desc">{m.desc}</div>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            </section>
+
+            <!-- Personalized Recommendations on Home -->
+            {#if homeRecommended.length > 0}
               <section class="shelf">
-                <h2>{section.title}</h2>
+                <div class="shelf-head">
+                  <h2>Sana Özel Önerilenler</h2>
+                  <button class="see-all" onclick={() => openDiscover("recommended")}>Tümünü Gör →</button>
+                </div>
                 <div class="card-row">
-                  {#each section.items as card}
+                  {#each homeRecommended as track, i}
                     <div
                       class="music-card"
                       role="button"
                       tabindex="0"
-                      onclick={() => openCard(card)}
-                      oncontextmenu={(e) =>
-                        card.kind === "track" &&
-                        openContextMenu(e, {
-                          id: card.id,
-                          title: card.title,
-                          artist: card.subtitle,
-                          album: "",
-                          durationSec: 0,
-                          thumbnail: card.thumbnail,
-                        })}
+                      onclick={() => playTrack(track, homeRecommended, i)}
+                      oncontextmenu={(e) => openContextMenu(e, track)}
                     >
                       <div class="card-art-wrap">
-                        <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <img src={track.thumbnail} alt="" class="card-art" loading="lazy" />
                         <div class="card-play"><Play size={18} fill="currentColor" /></div>
                       </div>
-                      <div class="truncate card-title">{card.title}</div>
-                      <div class="truncate card-sub">{card.subtitle}</div>
+                      <div class="truncate card-title">{track.title}</div>
+                      <div class="truncate card-sub">{track.artist}</div>
                     </div>
                   {/each}
                 </div>
               </section>
-            {/each}
+            {/if}
+
+            <!-- Weekly Top 50 Preview on Home -->
+            {#if homeTopPreview.length > 0}
+              <section class="shelf">
+                <div class="shelf-head">
+                  <h2>Haftanın Top 50'si</h2>
+                  <button class="see-all" onclick={() => openDiscover("top50")}>Tümünü Gör →</button>
+                </div>
+                <div class="card-row">
+                  {#each homeTopPreview as track, i}
+                    <div
+                      class="music-card"
+                      role="button"
+                      tabindex="0"
+                      onclick={() => playTrack(track, homeTopPreview, i)}
+                      oncontextmenu={(e) => openContextMenu(e, track)}
+                    >
+                      <div class="card-art-wrap">
+                        <img src={track.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <span class="rank-pill">#{i + 1}</span>
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{track.title}</div>
+                      <div class="truncate card-sub">{track.artist}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if homeLoading}
+              <div class="muted-state">Müzikler yükleniyor...</div>
+            {:else}
+              {#each homeSections as section}
+                <section class="shelf">
+                  <h2>{section.title}</h2>
+                  <div class="card-row">
+                    {#each section.items as card}
+                      <div
+                        class="music-card"
+                        role="button"
+                        tabindex="0"
+                        onclick={() => openCard(card)}
+                        oncontextmenu={(e) =>
+                          card.kind === "track" &&
+                          openContextMenu(e, {
+                            id: card.id,
+                            title: card.title,
+                            artist: card.subtitle,
+                            album: "",
+                            durationSec: 0,
+                            thumbnail: card.thumbnail,
+                          })}
+                      >
+                        <div class="card-art-wrap">
+                          <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                          <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                        </div>
+                        <div class="truncate card-title">{card.title}</div>
+                        <div class="truncate card-sub">{card.subtitle}</div>
+                      </div>
+                    {/each}
+                  </div>
+                </section>
+              {/each}
+            {/if}
           {/if}
         </div>
       {:else if view.type === "discover"}
@@ -1541,7 +1778,7 @@
             <h3>Güncelleme Yöneticisi</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Mevcut Sürüm: Chester Music v3.2.0</div>
+                <div class="s-label">Mevcut Sürüm: Chester Music v3.3.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
@@ -1989,13 +2226,44 @@
   }
   .home-header { display: flex; flex-direction: column; gap: 14px; margin-bottom: 22px; }
   .greeting, .page-title { font-size: 28px; font-weight: 800; letter-spacing: -0.025em; }
-  .mood-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mood-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 8px; padding-bottom: 4px; }
   .mood-chip {
-    padding: 6px 14px; border-radius: 99px; background: var(--surface-2);
+    padding: 6px 14px; border-radius: 99px; background: var(--surface-2); white-space: nowrap; flex-shrink: 0;
     border: 1px solid var(--border); font-size: 13px; color: var(--text-muted); font-weight: 500;
   }
   .mood-chip:hover { background: var(--surface-hover); color: var(--text); }
   .mood-chip.active { background: var(--accent); color: #0a0b0d; font-weight: 700; border-color: var(--accent); }
+
+  .mood-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 20px 24px; border-radius: 14px; margin-bottom: 24px;
+    background: linear-gradient(120deg, color-mix(in srgb, var(--mood-tint) 22%, var(--surface)), var(--surface));
+    border: 1px solid var(--border);
+  }
+  .mood-banner h2 { font-size: 26px; font-weight: 800; margin: 4px 0; }
+  .mood-banner p { font-size: 13.5px; color: var(--text-muted); }
+
+  .mood-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 10px; }
+  .mood-tile {
+    display: flex; align-items: stretch; text-align: left; overflow: hidden;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    transition: background 0.14s, transform 0.14s;
+  }
+  .mood-tile:hover { background: var(--surface-hover); transform: translateY(-1px); }
+  .tile-bar { width: 5px; background: var(--tile-tint); flex-shrink: 0; }
+  .tile-body { padding: 12px 14px; min-width: 0; }
+  .tile-title { font-weight: 700; font-size: 14px; margin-bottom: 3px; }
+  .tile-desc { font-size: 12px; color: var(--text-muted); }
+
+  .shelf-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .shelf-head h2 { margin-bottom: 0; }
+  .see-all { font-size: 12.5px; font-weight: 600; color: var(--accent); padding: 4px 8px; border-radius: 6px; }
+  .see-all:hover { background: var(--accent-dim); }
+  .rank-pill {
+    position: absolute; left: 8px; top: 8px; background: rgba(10, 11, 13, 0.82);
+    color: var(--accent); font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
 
   .quick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-bottom: 30px; }
   .quick-card {

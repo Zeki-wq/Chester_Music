@@ -115,10 +115,20 @@ impl InnerTube {
         let mut seen = std::collections::HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
 
-        Ok(SearchResults {
-            tracks,
-            playlists: vec![],
-        })
+        // Also fetch matching community/featured playlists for richer mood & search results
+        let mut playlists = Vec::new();
+        let pl_body = json!({
+            "query": q,
+            "params": "EgeKAQQoAEABagoQAxAEEAkQChAFEBU%3D"
+        });
+        if let Ok(pl_json) = self.post_ytm("search", pl_body).await {
+            Self::extract_playlist_cards_recursive(&pl_json, &mut playlists, data_saver);
+            let mut seen_pl = std::collections::HashSet::new();
+            playlists.retain(|p| seen_pl.insert(p.id.clone()));
+            playlists.truncate(12);
+        }
+
+        Ok(SearchResults { tracks, playlists })
     }
 
     pub async fn get_home(&self, data_saver: bool) -> Result<Vec<HomeSection>, String> {
@@ -633,7 +643,7 @@ impl InnerTube {
                         }
                     }
 
-                    if !items.is_empty() && out.len() < 8 {
+                    if !items.is_empty() && out.len() < 12 {
                         out.push(HomeSection { title, items });
                     }
                 }
@@ -644,6 +654,57 @@ impl InnerTube {
             Value::Array(arr) => {
                 for v in arr {
                     Self::extract_home_sections(v, out, data_saver);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_playlist_cards_recursive(val: &Value, out: &mut Vec<HomeCard>, data_saver: bool) {
+        match val {
+            Value::Object(map) => {
+                if let Some(mrlir) = map.get("musicResponsiveListItemRenderer") {
+                    if let Some(bid) = mrlir
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                    {
+                        if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK") || bid.starts_with("MPREb_") {
+                            let title = mrlir
+                                .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Çalma Listesi")
+                                .to_string();
+                            let subtitle = mrlir
+                                .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                                .and_then(|v| v.as_array())
+                                .map(|runs| {
+                                    runs.iter()
+                                        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                        .collect::<String>()
+                                })
+                                .unwrap_or_default();
+                            let thumbnail = Self::find_best_thumbnail(
+                                mrlir.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                                    .unwrap_or(&Value::Null),
+                                data_saver,
+                            );
+                            out.push(HomeCard {
+                                id: bid.to_string(),
+                                title,
+                                subtitle,
+                                thumbnail,
+                                kind: "playlist".to_string(),
+                            });
+                        }
+                    }
+                }
+                for v in map.values() {
+                    Self::extract_playlist_cards_recursive(v, out, data_saver);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::extract_playlist_cards_recursive(v, out, data_saver);
                 }
             }
             _ => {}

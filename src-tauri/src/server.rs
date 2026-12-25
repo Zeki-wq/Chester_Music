@@ -62,7 +62,7 @@ pub async fn start_local_server(
     };
 
     let router = Router::new()
-        .route("/stream/:video_id", get(stream_audio))
+        .route("/stream/:video_id", get(stream_audio).options(cors_preflight))
         .route("/remote", get(remote_ui))
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
@@ -111,6 +111,24 @@ impl LocalServerState {
     }
 }
 
+async fn cors_preflight() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Range, Content-Type, Accept, Origin",
+        )
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+        )
+        .header(header::ACCESS_CONTROL_MAX_AGE, "86400")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+}
+
 async fn stream_audio(
     State(state): State<LocalServerState>,
     Path(video_id): Path<String>,
@@ -147,6 +165,10 @@ async fn stream_audio(
                                 format!("bytes {}-{}/{}", start, end, total),
                             )
                             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header(
+                                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                                "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+                            )
                             .body(Body::from(slice))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
@@ -158,6 +180,10 @@ async fn stream_audio(
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_LENGTH, total)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+                )
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
@@ -168,7 +194,11 @@ async fn stream_audio(
     let stream_info = match state.yt.resolve_stream(&video_id, &quality).await {
         Ok(info) => info,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("Stream error: {}", e)).into_response();
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(format!("Stream error: {}", e)))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
         }
     };
 
@@ -184,7 +214,11 @@ async fn stream_audio(
     let upstream = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {}", e)).into_response();
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(format!("Upstream error: {}", e)))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
         }
     };
 
@@ -193,7 +227,11 @@ async fn stream_audio(
         .status(status)
         .header(header::CONTENT_TYPE, &stream_info.mime_type)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+        );
 
     if let Some(cl) = upstream.headers().get(header::CONTENT_LENGTH) {
         resp_builder = resp_builder.header(header::CONTENT_LENGTH, cl);

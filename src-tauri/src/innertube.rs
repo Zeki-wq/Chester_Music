@@ -338,19 +338,27 @@ impl InnerTube {
                     .collect();
 
                 if !audio_formats.is_empty() {
-                    audio_formats.sort_by_key(|a| a.0);
+                    // Prefer audio/mp4 (AAC) for universal WebView2/WebKit/Android compatibility, fallback to all audio
+                    let mp4_formats: Vec<_> = audio_formats
+                        .iter()
+                        .filter(|a| a.2.contains("mp4"))
+                        .cloned()
+                        .collect();
+                    let pool = if !mp4_formats.is_empty() {
+                        mp4_formats
+                    } else {
+                        audio_formats
+                    };
+                    let mut pool = pool;
+                    pool.sort_by_key(|a| a.0);
 
                     let chosen = match quality {
-                        "low" => audio_formats
-                            .iter()
-                            .find(|a| a.0 >= 48_000 && a.0 <= 80_000)
-                            .or_else(|| audio_formats.first()),
-                        "high" => audio_formats.last(),
-                        _ => audio_formats
+                        "low" => pool.first(),
+                        "high" => pool.last(),
+                        _ => pool
                             .iter()
                             .find(|a| a.0 >= 96_000 && a.0 <= 160_000)
-                            .or_else(|| audio_formats.get(audio_formats.len() / 2))
-                            .or_else(|| audio_formats.first()),
+                            .or_else(|| pool.last()),
                     };
 
                     if let Some((bitrate, stream_url, mime_type, content_length)) = chosen {

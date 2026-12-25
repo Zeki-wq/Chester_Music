@@ -245,9 +245,11 @@
       return;
     }
 
-    initEqualizer();
-    if (audioCtx && audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
+    if (settings.eqEnabled) {
+      initEqualizer();
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
     }
 
     if (newQueue) {
@@ -272,10 +274,12 @@
 
     const url = `http://127.0.0.1:${port}/stream/${encodeURIComponent(active.id)}?quality=${encodeURIComponent(settings.audioQuality)}`;
     audioEl.src = url;
+    audioEl.load();
     audioEl.volume = muted ? 0 : volume;
-    audioEl.play().catch(() => {
+    audioEl.play().catch((err) => {
       isBuffering = false;
-      showToast("Şarkı başlatılamadı, tekrar dene");
+      console.error("Audio play error:", err);
+      showToast(`Şarkı başlatılamadı: ${err?.name || "akış hatası"}`);
     });
 
     api.recordHistory(active).then(async () => {
@@ -1304,7 +1308,7 @@
             <h3>Güncelleme Yöneticisi</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Mevcut Sürüm: Chester Music v3.1.0</div>
+                <div class="s-label">Mevcut Sürüm: Chester Music v3.1.1</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}

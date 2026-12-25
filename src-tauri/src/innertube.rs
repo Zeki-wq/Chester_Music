@@ -380,9 +380,28 @@ impl InnerTube {
         }
 
         let vd = self.get_visitor_data().await;
+        let cpn = format!("{}", uuid::Uuid::new_v4().simple())[..16].to_string();
 
-        // Proven working InnerTube clients with fresh visitorData + matching User-Agent & Client-Name headers
+        // Primary: VISIONOS (client 101) — proven zero-403 full-track streaming past 1MB/2MB/end!
+        // Fallbacks: IOS 20 and ANDROID 20
         let clients: [(Value, &str, &str, &str); 3] = [
+            (
+                json!({
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                    "hl": "tr",
+                    "gl": "TR",
+                    "visitorData": vd
+                }),
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                "101",
+                "1.02",
+            ),
             (
                 json!({
                     "clientName": "IOS",
@@ -412,23 +431,6 @@ impl InnerTube {
                 "3",
                 "20.10.38",
             ),
-            (
-                json!({
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": "1.71.26",
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "osName": "Android",
-                    "osVersion": "12L",
-                    "androidSdkVersion": 32,
-                    "hl": "tr",
-                    "gl": "TR",
-                    "visitorData": vd
-                }),
-                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                "28",
-                "1.71.26",
-            ),
         ];
 
         let mut last_err = String::from("Ses akışı bulunamadı");
@@ -436,6 +438,7 @@ impl InnerTube {
         for (client_ctx, client_ua, client_id, client_ver) in clients {
             let body = json!({
                 "videoId": video_id,
+                "cpn": cpn,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
                 "context": {

@@ -23,10 +23,11 @@ impl DiscordRpc {
         {
             let (tx, rx) = mpsc::channel::<DiscordCmd>();
             std::thread::spawn(move || {
-                use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+                use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
+                use serde_json::json;
 
-                // Chester Music Discord Application ID
-                let mut client = DiscordIpcClient::new("1271273225120125040").ok();
+                // Official Chester Music Discord Application ID
+                let mut client = DiscordIpcClient::new("1585998100122833071").ok();
                 let mut connected = false;
                 let mut enabled = initial_enabled;
 
@@ -76,16 +77,14 @@ impl DiscordRpc {
                                 if let Some(ref mut c) = client {
                                     let now = chrono::Utc::now().timestamp();
                                     let start = now - (position_sec as i64);
-                                    let end = if track.duration_sec > 0 {
-                                        Some(start + track.duration_sec as i64)
+                                    let timestamps = if track.duration_sec > 0 {
+                                        json!({
+                                            "start": start,
+                                            "end": start + (track.duration_sec as i64)
+                                        })
                                     } else {
-                                        None
+                                        json!({ "start": start })
                                     };
-
-                                    let mut timestamps = activity::Timestamps::new().start(start);
-                                    if let Some(e) = end {
-                                        timestamps = timestamps.end(e);
-                                    }
 
                                     let details = if track.title.len() < 2 {
                                         format!("{} ", track.title)
@@ -97,22 +96,38 @@ impl DiscordRpc {
                                     } else {
                                         track.artist.clone()
                                     };
+                                    let large_image = if track.thumbnail.is_empty() {
+                                        "chester_logo"
+                                    } else {
+                                        track.thumbnail.as_str()
+                                    };
+                                    let large_text = if !track.album.is_empty() {
+                                        track.album.as_str()
+                                    } else {
+                                        "Chester Music"
+                                    };
 
-                                    let assets = activity::Assets::new()
-                                        .large_image(if track.thumbnail.is_empty() {
-                                            "chester_logo"
-                                        } else {
-                                            &track.thumbnail
-                                        })
-                                        .large_text("Chester Music");
+                                    // type: 2 = Listening ("Dinliyor") with live Spotify-style progress bar
+                                    let payload = json!({
+                                        "cmd": "SET_ACTIVITY",
+                                        "args": {
+                                            "pid": std::process::id(),
+                                            "activity": {
+                                                "type": 2,
+                                                "status_display_type": 0,
+                                                "details": details,
+                                                "state": state,
+                                                "timestamps": timestamps,
+                                                "assets": {
+                                                    "large_image": large_image,
+                                                    "large_text": large_text
+                                                }
+                                            }
+                                        },
+                                        "nonce": uuid::Uuid::new_v4().to_string()
+                                    });
 
-                                    let payload = activity::Activity::new()
-                                        .details(&details)
-                                        .state(&state)
-                                        .timestamps(timestamps)
-                                        .assets(assets);
-
-                                    if c.set_activity(payload).is_err() {
+                                    if c.send(payload, 1).is_err() {
                                         connected = false;
                                     }
                                 }

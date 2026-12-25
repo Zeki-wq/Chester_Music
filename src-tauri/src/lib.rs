@@ -14,12 +14,15 @@ use models::{
 };
 use server::LocalServerState;
 use std::sync::Arc;
+use tauri::{Emitter, Manager, State};
+use tokio::sync::OnceCell;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, State, WindowEvent,
+    WindowEvent,
 };
-use tokio::sync::OnceCell;
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -385,21 +388,7 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let db = Arc::new(Database::open().expect("Failed to open Chester Music database"));
-    let settings = db.get_settings();
-    let discord = Arc::new(DiscordRpc::new(settings.discord_rpc));
-    let yt = InnerTube::new();
-
-    let app_state = AppState {
-        db: db.clone(),
-        yt: yt.clone(),
-        discord,
-        server: OnceCell::new(),
-    };
-
-    let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .manage(app_state);
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -409,72 +398,94 @@ pub fn run() {
         ));
     }
 
-    builder
-        .setup(move |app| {
-            let handle = app.handle().clone();
-            let yt_clone = yt.clone();
-            let db_clone = db.clone();
-
-            tauri::async_runtime::spawn(async move {
-                if let Ok(srv) = server::start_local_server(db_clone, yt_clone, handle.clone()).await {
-                    let st = handle.state::<AppState>();
-                    let _ = st.server.set(srv);
-                    let _ = handle.emit("server-ready", ());
-                }
+    builder = builder.setup(move |app| {
+        let data_dir = app
+            .path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| {
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("ChesterMusic")
             });
+        let db = Arc::new(Database::open_in(data_dir).expect("Failed to open Chester Music database"));
+        let settings = db.get_settings();
+        let discord = Arc::new(DiscordRpc::new(settings.discord_rpc));
+        let yt = InnerTube::new();
 
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                let show_i = MenuItem::with_id(app, "show", "Chester Music'i Aç", true, None::<&str>)?;
-                let toggle_i = MenuItem::with_id(app, "toggle", "Oynat / Duraklat", true, None::<&str>)?;
-                let next_i = MenuItem::with_id(app, "next", "Sonraki Şarkı", true, None::<&str>)?;
-                let quit_i = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show_i, &toggle_i, &next_i, &quit_i])?;
+        app.manage(AppState {
+            db: db.clone(),
+            yt: yt.clone(),
+            discord,
+            server: OnceCell::new(),
+        });
 
-                let mut tray_builder = TrayIconBuilder::new()
-                    .menu(&menu)
-                    .tooltip("Chester Music");
-                if let Some(icon) = app.default_window_icon() {
-                    tray_builder = tray_builder.icon(icon.clone());
-                }
-                let _tray = tray_builder
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        }
-                        "toggle" => {
-                            let _ = app.emit("remote-command", serde_json::json!({"type": "toggle"}));
-                        }
-                        "next" => {
-                            let _ = app.emit("remote-command", serde_json::json!({"type": "next"}));
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            if let Some(w) = tray.app_handle().get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        }
-                    })
-                    .build(app)?;
+        let handle = app.handle().clone();
+        let yt_clone = yt.clone();
+        let db_clone = db.clone();
+
+        tauri::async_runtime::spawn(async move {
+            if let Ok(srv) = server::start_local_server(db_clone, yt_clone, handle.clone()).await {
+                let st = handle.state::<AppState>();
+                let _ = st.server.set(srv);
+                let _ = handle.emit("server-ready", ());
             }
+        });
 
-            Ok(())
-        })
-        .on_window_event(|window, event| {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let show_i = MenuItem::with_id(app, "show", "Chester Music'i Aç", true, None::<&str>)?;
+            let toggle_i = MenuItem::with_id(app, "toggle", "Oynat / Duraklat", true, None::<&str>)?;
+            let next_i = MenuItem::with_id(app, "next", "Sonraki Şarkı", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &toggle_i, &next_i, &quit_i])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Chester Music");
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "toggle" => {
+                        let _ = app.emit("remote-command", serde_json::json!({"type": "toggle"}));
+                    }
+                    "next" => {
+                        let _ = app.emit("remote-command", serde_json::json!({"type": "next"}));
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+        }
+
+        Ok(())
+    });
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.state::<AppState>();
                 if st.db.get_settings().minimize_to_tray {
@@ -482,7 +493,10 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-        })
+        });
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_server_port,
             search_music,

@@ -5,11 +5,36 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteClientDef {
+    client_name: String,
+    client_version: String,
+    x_client_name: String,
+    user_agent: String,
+    #[serde(default)]
+    device_make: Option<String>,
+    #[serde(default)]
+    device_model: Option<String>,
+    #[serde(default)]
+    os_name: Option<String>,
+    #[serde(default)]
+    os_version: Option<String>,
+    #[serde(default)]
+    android_sdk_version: Option<u32>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct RemoteEngineConfig {
+    clients: Vec<RemoteClientDef>,
+}
+
 #[derive(Clone)]
 pub struct InnerTube {
     client: Client,
     stream_cache: Arc<RwLock<HashMap<String, (StreamInfo, i64)>>>,
     visitor_data: Arc<RwLock<(String, i64)>>,
+    remote_clients: Arc<RwLock<(Vec<RemoteClientDef>, i64)>>,
 }
 
 impl InnerTube {
@@ -26,7 +51,76 @@ impl InnerTube {
             client,
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
             visitor_data: Arc::new(RwLock::new((String::new(), 0))),
+            remote_clients: Arc::new(RwLock::new((Self::default_clients(), 0))),
         }
+    }
+
+    fn default_clients() -> Vec<RemoteClientDef> {
+        vec![
+            RemoteClientDef {
+                client_name: "VISIONOS".to_string(),
+                client_version: "1.02".to_string(),
+                x_client_name: "101".to_string(),
+                user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15".to_string(),
+                device_make: Some("Apple".to_string()),
+                device_model: Some("RealityDevice17,1".to_string()),
+                os_name: Some("visionOS".to_string()),
+                os_version: Some("26.5.23O471".to_string()),
+                android_sdk_version: None,
+            },
+            RemoteClientDef {
+                client_name: "IOS".to_string(),
+                client_version: "20.10.4".to_string(),
+                x_client_name: "5".to_string(),
+                user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)".to_string(),
+                device_make: Some("Apple".to_string()),
+                device_model: Some("iPhone16,2".to_string()),
+                os_name: Some("iPhone".to_string()),
+                os_version: Some("18.3.2.22D82".to_string()),
+                android_sdk_version: None,
+            },
+            RemoteClientDef {
+                client_name: "ANDROID".to_string(),
+                client_version: "20.10.38".to_string(),
+                x_client_name: "3".to_string(),
+                user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip".to_string(),
+                device_make: None,
+                device_model: None,
+                os_name: None,
+                os_version: None,
+                android_sdk_version: Some(30),
+            },
+        ]
+    }
+
+    /// Fetches self-healing engine-config.json once every 12 hours (~600 bytes).
+    async fn get_active_clients(&self) -> Vec<RemoteClientDef> {
+        let now = chrono::Utc::now().timestamp();
+        {
+            let guard = self.remote_clients.read().await;
+            if guard.1 > now && !guard.0.is_empty() {
+                return guard.0.clone();
+            }
+        }
+        if let Ok(resp) = self
+            .client
+            .get("https://raw.githubusercontent.com/Zeki-wq/Ollie--musicplayer/main/engine-config.json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(cfg) = resp.json::<RemoteEngineConfig>().await {
+                    if !cfg.clients.is_empty() {
+                        let mut guard = self.remote_clients.write().await;
+                        *guard = (cfg.clients.clone(), now + 43200);
+                        return cfg.clients;
+                    }
+                }
+            }
+        }
+        let mut guard = self.remote_clients.write().await;
+        guard.1 = now + 3600;
+        guard.0.clone()
     }
 
     async fn get_visitor_data(&self) -> String {
@@ -381,68 +475,43 @@ impl InnerTube {
 
         let vd = self.get_visitor_data().await;
         let cpn = format!("{}", uuid::Uuid::new_v4().simple())[..16].to_string();
-
-        // Primary: VISIONOS (client 101) — proven zero-403 full-track streaming past 1MB/2MB/end!
-        // Fallbacks: IOS 20 and ANDROID 20
-        let clients: [(Value, &str, &str, &str); 3] = [
-            (
-                json!({
-                    "clientName": "VISIONOS",
-                    "clientVersion": "1.02",
-                    "deviceMake": "Apple",
-                    "deviceModel": "RealityDevice17,1",
-                    "osName": "visionOS",
-                    "osVersion": "26.5.23O471",
-                    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-                    "hl": "tr",
-                    "gl": "TR",
-                    "visitorData": vd
-                }),
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-                "101",
-                "1.02",
-            ),
-            (
-                json!({
-                    "clientName": "IOS",
-                    "clientVersion": "20.10.4",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "tr",
-                    "gl": "TR",
-                    "visitorData": vd
-                }),
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-                "5",
-                "20.10.4",
-            ),
-            (
-                json!({
-                    "clientName": "ANDROID",
-                    "clientVersion": "20.10.38",
-                    "androidSdkVersion": 30,
-                    "hl": "tr",
-                    "gl": "TR",
-                    "visitorData": vd
-                }),
-                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
-                "3",
-                "20.10.38",
-            ),
-        ];
+        let clients = self.get_active_clients().await;
 
         let mut last_err = String::from("Ses akışı bulunamadı");
 
-        for (client_ctx, client_ua, client_id, client_ver) in clients {
+        for cl in clients {
+            let mut client_map = serde_json::Map::new();
+            client_map.insert("clientName".into(), json!(cl.client_name));
+            client_map.insert("clientVersion".into(), json!(cl.client_version));
+            client_map.insert("userAgent".into(), json!(cl.user_agent));
+            client_map.insert("hl".into(), json!("tr"));
+            client_map.insert("gl".into(), json!("TR"));
+            if !vd.is_empty() {
+                client_map.insert("visitorData".into(), json!(vd));
+            }
+            if let Some(v) = cl.device_make {
+                client_map.insert("deviceMake".into(), json!(v));
+            }
+            if let Some(v) = cl.device_model {
+                client_map.insert("deviceModel".into(), json!(v));
+            }
+            if let Some(v) = cl.os_name {
+                client_map.insert("osName".into(), json!(v));
+            }
+            if let Some(v) = cl.os_version {
+                client_map.insert("osVersion".into(), json!(v));
+            }
+            if let Some(v) = cl.android_sdk_version {
+                client_map.insert("androidSdkVersion".into(), json!(v));
+            }
+
             let body = json!({
                 "videoId": video_id,
                 "cpn": cpn,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
                 "context": {
-                    "client": client_ctx
+                    "client": Value::Object(client_map)
                 }
             });
 
@@ -450,12 +519,13 @@ impl InnerTube {
                 .client
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
-                .header("User-Agent", client_ua)
-                .header("X-YouTube-Client-Name", client_id)
-                .header("X-YouTube-Client-Version", client_ver);
+                .header("User-Agent", &cl.user_agent)
+                .header("X-YouTube-Client-Name", &cl.x_client_name)
+                .header("X-YouTube-Client-Version", &cl.client_version);
             if !vd.is_empty() {
                 req = req.header("X-Goog-Visitor-Id", &vd);
             }
+            let client_ua = cl.user_agent.as_str();
             let resp = req.json(&body).send().await;
 
             let Ok(resp) = resp else {

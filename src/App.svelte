@@ -132,6 +132,7 @@
 
   let queue = $state<Track[]>([]);
   let queueIndex = $state(-1);
+  let userQueuedCount = $state(0);
   let isPlaying = $state(false);
   let isBuffering = $state(false);
   let currentTime = $state(0);
@@ -295,7 +296,7 @@
     return 0;
   }
 
-  async function playTrack(track: Track, newQueue?: Track[], startIndex = 0) {
+  async function playTrack(track: Track, newQueue?: Track[], startIndex = 0, preserveUserQueue = false) {
     const port = await ensureServerPort();
     if (!port) {
       showToast("Ses motoru hazırlanıyor...");
@@ -312,6 +313,7 @@
     if (newQueue) {
       queue = [...newQueue];
       queueIndex = startIndex;
+      if (!preserveUserQueue) userQueuedCount = 0;
     } else {
       const existing = queue.findIndex((t) => t.id === track.id);
       if (existing >= 0) {
@@ -319,6 +321,7 @@
       } else {
         queue = [track, ...queue];
         queueIndex = 0;
+        userQueuedCount = 0;
       }
     }
 
@@ -382,14 +385,17 @@
       return;
     }
     let nextIdx = queueIndex + 1;
-    if (shuffle && queue.length > 1) {
+    if (userQueuedCount > 0) {
+      // Always honor manually queued tracks first (even if shuffle is enabled)
+      userQueuedCount = Math.max(0, userQueuedCount - 1);
+    } else if (shuffle && queue.length > 1) {
       nextIdx = Math.floor(Math.random() * queue.length);
     }
     if (nextIdx >= queue.length) {
       if (repeat === "all") nextIdx = 0;
       else return;
     }
-    playTrack(queue[nextIdx], queue, nextIdx);
+    playTrack(queue[nextIdx], queue, nextIdx, true);
   }
 
   function playPrev() {
@@ -399,23 +405,42 @@
       return;
     }
     const prevIdx = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
-    playTrack(queue[prevIdx], queue, prevIdx);
+    playTrack(queue[prevIdx], queue, prevIdx, true);
   }
 
   function addToQueue(track: Track, next = false) {
-    if (queue.length === 0) {
+    if (queue.length === 0 || queueIndex < 0) {
       playTrack(track, [track], 0);
+      showToast(`Çalınıyor: ${track.title}`);
       return;
     }
-    if (next && queueIndex >= 0) {
-      const copy = [...queue];
+    const copy = [...queue];
+    if (next) {
       copy.splice(queueIndex + 1, 0, track);
+      userQueuedCount += 1;
       queue = copy;
       showToast(`Sonraki çalınacak: ${track.title}`);
     } else {
-      queue = [...queue, track];
+      // Insert right after previously manually-queued tracks (Spotify behavior!)
+      const insertAt = Math.min(copy.length, queueIndex + 1 + userQueuedCount);
+      copy.splice(insertAt, 0, track);
+      userQueuedCount += 1;
+      queue = copy;
       showToast(`Sıraya eklendi: ${track.title}`);
     }
+    syncState();
+  }
+
+  function moveQueueItem(from: number, to: number) {
+    if (to < 0 || to >= queue.length) return;
+    const copy = [...queue];
+    const [item] = copy.splice(from, 1);
+    copy.splice(to, 0, item);
+    queue = copy;
+    if (queueIndex === from) queueIndex = to;
+    else if (from < queueIndex && to >= queueIndex) queueIndex -= 1;
+    else if (from > queueIndex && to <= queueIndex) queueIndex += 1;
+    syncState();
   }
 
   function removeFromQueue(idx: number) {
@@ -1793,7 +1818,7 @@
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v3.5.0</div>
+                <div class="s-label">Chester Music v3.6.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
@@ -1879,16 +1904,24 @@
           <div class="rp-list">
             {#each queue as track, i}
               <div class="rp-track" class:active={i === queueIndex}>
-                <button class="rp-track-btn" onclick={() => playTrack(track, queue, i)}>
+                <button class="rp-track-btn" onclick={() => playTrack(track, queue, i, true)}>
                   <img src={track.thumbnail} alt="" class="rp-art" />
                   <div class="rp-meta">
                     <div class="truncate rp-title">{track.title}</div>
                     <div class="truncate rp-artist">{track.artist}</div>
                   </div>
                 </button>
-                <button class="rp-del" onclick={() => removeFromQueue(i)} title="Sıradan çıkar">
-                  <X size={13} />
-                </button>
+                <div class="rp-controls">
+                  {#if i > 0}
+                    <button class="rp-del" onclick={() => moveQueueItem(i, i - 1)} title="Yukarı">↑</button>
+                  {/if}
+                  {#if i < queue.length - 1}
+                    <button class="rp-del" onclick={() => moveQueueItem(i, i + 1)} title="Aşağı">↓</button>
+                  {/if}
+                  <button class="rp-del" onclick={() => removeFromQueue(i)} title="Sıradan çıkar">
+                    <X size={13} />
+                  </button>
+                </div>
               </div>
             {/each}
           </div>
@@ -2053,6 +2086,25 @@
       {/if}
     </div>
   </footer>
+
+  <!-- MOBILE BOTTOM NAV (visible only on phones / Android) -->
+  <nav class="mobile-nav">
+    <button class:active={view.type === "home"} onclick={() => (view = { type: "home" })}>
+      <Home size={20} /><span>Ana Sayfa</span>
+    </button>
+    <button class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
+      <TrendingUp size={20} /><span>Top 50</span>
+    </button>
+    <button class:active={view.type === "liked"} onclick={() => (view = { type: "liked" })}>
+      <Heart size={20} /><span>Beğenilen</span>
+    </button>
+    <button class:active={view.type === "downloads"} onclick={() => (view = { type: "downloads" })}>
+      <HardDriveDownload size={20} /><span>İndirilen</span>
+    </button>
+    <button class:active={view.type === "settings"} onclick={() => (view = { type: "settings" })}>
+      <Settings size={20} /><span>Ayarlar</span>
+    </button>
+  </nav>
 </div>
 
 <!-- FULL-SCREEN NOW PLAYING + SYNCED LYRICS -->
@@ -2373,8 +2425,44 @@
   .rp-meta { min-width: 0; }
   .rp-title { font-size: 13px; font-weight: 500; }
   .rp-artist { font-size: 11.5px; color: var(--text-muted); }
-  .rp-del { color: var(--text-subtle); padding: 4px; border-radius: 4px; }
-  .rp-del:hover { color: var(--text); }
+  .rp-controls { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .rp-del { color: var(--text-subtle); padding: 4px; border-radius: 4px; font-size: 12px; }
+  .rp-del:hover { color: var(--text); background: var(--surface-hover); }
+
+  .mobile-nav { display: none; }
+
+  @media (max-width: 768px) {
+    .topbar { padding-top: env(safe-area-inset-top, 0px); height: auto; min-height: 54px; }
+    .topbar-left, .win-controls { display: none; }
+    .sidebar { display: none; }
+    .right-panel { position: fixed; inset: 54px 0 132px 0; width: 100%; z-index: 500; }
+    .page { padding: 16px 14px 28px; }
+    .greeting, .page-title { font-size: 22px; }
+    .hero { flex-direction: column; align-items: flex-start; gap: 12px; }
+    .hero-art { width: 120px; height: 120px; }
+    .hero-info h1 { font-size: 24px; }
+    .track-head, .track-row { grid-template-columns: 28px 1fr 112px; }
+    .track-head span:nth-child(3), .row-album { display: none; }
+    .player-bar {
+      height: auto; padding: 8px 12px; grid-template-columns: 1fr auto; gap: 8px;
+    }
+    .pb-right { display: none; }
+    .pb-center { align-items: flex-end; }
+    .progress-row { display: none; }
+    .np-overlay { inset: 0; padding: 20px; }
+    .np-grid { grid-template-columns: 1fr; gap: 20px; }
+    .np-art { width: 200px; height: 200px; }
+    .mobile-nav {
+      display: grid; grid-template-columns: repeat(5, 1fr);
+      background: var(--surface); border-top: 1px solid var(--border);
+      padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
+    }
+    .mobile-nav button {
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+      color: var(--text-muted); font-size: 10.5px; padding: 4px 0;
+    }
+    .mobile-nav button.active { color: var(--accent); }
+  }
 
   .lyrics-box { flex: 1; overflow-y: auto; padding: 18px; }
   .lyrics-text { white-space: pre-wrap; font-family: inherit; font-size: 14.5px; line-height: 1.75; color: var(--text); }

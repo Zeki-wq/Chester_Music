@@ -9,10 +9,7 @@ pub struct Database {
 }
 
 impl Database {
-    pub fn open() -> Result<Self, String> {
-        let base_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ChesterMusic");
+    pub fn open_in(base_dir: PathBuf) -> Result<Self, String> {
         let downloads_dir = base_dir.join("downloads");
         std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
         let db_path = base_dir.join("chester.db");

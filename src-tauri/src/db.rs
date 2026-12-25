@@ -1,5 +1,9 @@
-use crate::models::{AppSettings, DownloadedTrack, Playlist, Track};
+use crate::models::{
+    AppSettings, DownloadedTrack, LibrarySyncPayload, Playlist, SyncLikedItem, SyncPlaylistItem,
+    Track,
+};
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -77,9 +81,26 @@ impl Database {
                 thumbnail TEXT NOT NULL,
                 PRIMARY KEY (playlist_id, track_id)
             );
+
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
             ",
         )
         .map_err(|e| e.to_string())?;
+
+        // Safe additive column migration for sync timestamps
+        let _ = conn.execute(
+            "ALTER TABLE playlists ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE playlists SET updated_at = created_at WHERE updated_at = 0",
+            [],
+        );
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -95,6 +116,25 @@ impl Database {
         }
 
         Ok(db)
+    }
+
+    pub fn get_or_create_device_id(&self) -> String {
+        let conn = self.conn.lock().unwrap();
+        if let Ok(id) = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'device_id'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        let id = format!("cm_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('device_id', ?1)",
+            params![id],
+        );
+        id
     }
 
     fn merge_legacy_dir(&self, legacy_dir: &Path) {
@@ -124,7 +164,8 @@ impl Database {
                     INSERT OR IGNORE INTO settings SELECT * FROM legacy.settings;
                     INSERT OR IGNORE INTO liked_tracks SELECT * FROM legacy.liked_tracks;
                     INSERT OR IGNORE INTO history SELECT * FROM legacy.history;
-                    INSERT OR IGNORE INTO playlists SELECT * FROM legacy.playlists;
+                    INSERT OR IGNORE INTO playlists (id, name, description, thumbnail, source_url, created_at, updated_at)
+                        SELECT id, name, description, thumbnail, source_url, created_at, created_at FROM legacy.playlists;
                     INSERT OR IGNORE INTO playlist_tracks SELECT * FROM legacy.playlist_tracks;
                     INSERT OR IGNORE INTO downloads SELECT * FROM legacy.downloads;
                     DETACH DATABASE legacy;
@@ -137,7 +178,6 @@ impl Database {
             }
         }
 
-        // Also copy any downloaded audio files from legacy folder
         let legacy_dl = legacy_dir.join("downloads");
         if let Ok(entries) = std::fs::read_dir(&legacy_dl) {
             for entry in entries.flatten() {
@@ -199,6 +239,7 @@ impl Database {
 
     pub fn toggle_like(&self, track: &Track) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
@@ -210,9 +251,12 @@ impl Database {
         if exists {
             conn.execute("DELETE FROM liked_tracks WHERE id = ?1", params![track.id])
                 .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, deleted_at) VALUES ('like', ?1, ?2)",
+                params![track.id, now],
+            );
             Ok(false)
         } else {
-            let now = chrono::Utc::now().timestamp();
             conn.execute(
                 "INSERT OR REPLACE INTO liked_tracks (id, title, artist, album, duration_sec, thumbnail, added_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -227,13 +271,17 @@ impl Database {
                 ],
             )
             .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "DELETE FROM sync_tombstones WHERE entity_type = 'like' AND entity_id = ?1",
+                params![track.id],
+            );
             Ok(true)
         }
     }
 
     pub fn record_history(&self, track: &Track) {
         let conn = self.conn.lock().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp_millis();
         let _ = conn.execute(
             "INSERT OR REPLACE INTO history (id, title, artist, album, duration_sec, thumbnail, played_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -311,11 +359,11 @@ impl Database {
     ) -> Result<Playlist, String> {
         let conn = self.conn.lock().unwrap();
         let id = format!("local_{}", uuid::Uuid::new_v4().simple());
-        let now = chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp_millis();
         conn.execute(
-            "INSERT INTO playlists (id, name, description, thumbnail, source_url, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, name, description, thumbnail, source_url, now],
+            "INSERT INTO playlists (id, name, description, thumbnail, source_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, name, description, thumbnail, source_url, now, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(Playlist {
@@ -331,6 +379,7 @@ impl Database {
 
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
             params![playlist_id],
@@ -338,6 +387,10 @@ impl Database {
         .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])
             .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, deleted_at) VALUES ('playlist', ?1, ?2)",
+            params![playlist_id, now],
+        );
         Ok(())
     }
 
@@ -376,6 +429,12 @@ impl Database {
                 added += n;
             }
         }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let _ = conn.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        );
 
         if let Some(first) = tracks.first() {
             let _ = conn.execute(
@@ -418,12 +477,380 @@ impl Database {
         track_id: &str,
     ) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
         conn.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
             params![playlist_id, track_id],
         )
         .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        );
         Ok(())
+    }
+
+    /// Normalize legacy unix-second timestamps into unix-milliseconds for clean comparison.
+    fn norm_ts(ts: i64) -> i64 {
+        if ts > 0 && ts < 10_000_000_000 {
+            ts * 1000
+        } else {
+            ts
+        }
+    }
+
+    /// Export full library snapshot (including tombstones) for peer-to-peer Chester Connect sync.
+    pub fn export_library_sync(&self) -> LibrarySyncPayload {
+        let conn = self.conn.lock().unwrap();
+        let mut liked = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, title, artist, album, duration_sec, thumbnail, added_at FROM liked_tracks",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(SyncLikedItem {
+                    track: Track {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        artist: r.get(2)?,
+                        album: r.get(3)?,
+                        duration_sec: r.get(4)?,
+                        thumbnail: r.get(5)?,
+                        artist_id: None,
+                        album_id: None,
+                    },
+                    updated_at: Self::norm_ts(r.get(6)?),
+                    deleted: false,
+                })
+            }) {
+                for item in rows.flatten() {
+                    liked.push(item);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT entity_id, deleted_at FROM sync_tombstones WHERE entity_type = 'like'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    liked.push(SyncLikedItem {
+                        track: Track {
+                            id,
+                            title: String::new(),
+                            artist: String::new(),
+                            album: String::new(),
+                            duration_sec: 0,
+                            thumbnail: String::new(),
+                            artist_id: None,
+                            album_id: None,
+                        },
+                        updated_at: ts,
+                        deleted: true,
+                    });
+                }
+            }
+        }
+
+        let mut playlists = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, description, thumbnail, source_url, CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END FROM playlists",
+        ) {
+            let pl_rows: Vec<(String, String, String, String, Option<String>, i64)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        Self::norm_ts(r.get(5)?),
+                    ))
+                })
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+
+            for (id, name, description, thumbnail, source_url, updated_at) in pl_rows {
+                let mut tracks = Vec::new();
+                if let Ok(mut ts) = conn.prepare(
+                    "SELECT track_id, title, artist, album, duration_sec, thumbnail FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC",
+                ) {
+                    if let Ok(trows) = ts.query_map(params![id], |r| {
+                        Ok(Track {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            artist: r.get(2)?,
+                            album: r.get(3)?,
+                            duration_sec: r.get(4)?,
+                            thumbnail: r.get(5)?,
+                            artist_id: None,
+                            album_id: None,
+                        })
+                    }) {
+                        tracks = trows.flatten().collect();
+                    }
+                }
+                playlists.push(SyncPlaylistItem {
+                    id,
+                    name,
+                    description,
+                    thumbnail,
+                    source_url,
+                    updated_at,
+                    deleted: false,
+                    tracks,
+                });
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT entity_id, deleted_at FROM sync_tombstones WHERE entity_type = 'playlist'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    playlists.push(SyncPlaylistItem {
+                        id,
+                        name: String::new(),
+                        description: String::new(),
+                        thumbnail: String::new(),
+                        source_url: None,
+                        updated_at: ts,
+                        deleted: true,
+                        tracks: vec![],
+                    });
+                }
+            }
+        }
+
+        let mut history = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, title, artist, album, duration_sec, thumbnail, played_at FROM history ORDER BY played_at DESC LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    Track {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        artist: r.get(2)?,
+                        album: r.get(3)?,
+                        duration_sec: r.get(4)?,
+                        thumbnail: r.get(5)?,
+                        artist_id: None,
+                        album_id: None,
+                    },
+                    Self::norm_ts(r.get(6)?),
+                ))
+            }) {
+                history = rows.flatten().collect();
+            }
+        }
+
+        LibrarySyncPayload {
+            liked,
+            playlists,
+            history,
+        }
+    }
+
+    /// Merge remote peer library using last-write-wins timestamps + tombstones. Returns true if anything changed locally.
+    pub fn merge_library_sync(&self, payload: &LibrarySyncPayload) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut changed = false;
+
+        // 1) Likes merge
+        let mut local_likes: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, added_at FROM liked_tracks") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    local_likes.insert(id, ts);
+                }
+            }
+        }
+        let mut local_like_tomb: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT entity_id, deleted_at FROM sync_tombstones WHERE entity_type = 'like'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    local_like_tomb.insert(id, ts);
+                }
+            }
+        }
+
+        for item in &payload.liked {
+            let r_ts = Self::norm_ts(item.updated_at);
+            let l_active = local_likes.get(&item.track.id).copied().unwrap_or(0);
+            let l_tomb = local_like_tomb.get(&item.track.id).copied().unwrap_or(0);
+            let l_max = l_active.max(l_tomb);
+
+            if r_ts <= l_max {
+                continue;
+            }
+            if item.deleted {
+                if l_active > 0 {
+                    let _ = conn.execute(
+                        "DELETE FROM liked_tracks WHERE id = ?1",
+                        params![item.track.id],
+                    );
+                    changed = true;
+                }
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, deleted_at) VALUES ('like', ?1, ?2)",
+                    params![item.track.id, r_ts],
+                );
+            } else if !item.track.title.is_empty() {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO liked_tracks (id, title, artist, album, duration_sec, thumbnail, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        item.track.id,
+                        item.track.title,
+                        item.track.artist,
+                        item.track.album,
+                        item.track.duration_sec,
+                        item.track.thumbnail,
+                        r_ts
+                    ],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM sync_tombstones WHERE entity_type = 'like' AND entity_id = ?1",
+                    params![item.track.id],
+                );
+                changed = true;
+            }
+        }
+
+        // 2) Playlists merge
+        let mut local_pls: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END FROM playlists",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    local_pls.insert(id, ts);
+                }
+            }
+        }
+        let mut local_pl_tomb: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT entity_id, deleted_at FROM sync_tombstones WHERE entity_type = 'playlist'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, Self::norm_ts(r.get::<_, i64>(1)?)))
+            }) {
+                for (id, ts) in rows.flatten() {
+                    local_pl_tomb.insert(id, ts);
+                }
+            }
+        }
+
+        for pl in &payload.playlists {
+            let r_ts = Self::norm_ts(pl.updated_at);
+            let l_active = local_pls.get(&pl.id).copied().unwrap_or(0);
+            let l_tomb = local_pl_tomb.get(&pl.id).copied().unwrap_or(0);
+            let l_max = l_active.max(l_tomb);
+
+            if r_ts <= l_max {
+                continue;
+            }
+            if pl.deleted {
+                if l_active > 0 {
+                    let _ = conn.execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                        params![pl.id],
+                    );
+                    let _ = conn.execute("DELETE FROM playlists WHERE id = ?1", params![pl.id]);
+                    changed = true;
+                }
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, deleted_at) VALUES ('playlist', ?1, ?2)",
+                    params![pl.id, r_ts],
+                );
+            } else if !pl.name.is_empty() {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO playlists (id, name, description, thumbnail, source_url, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, COALESCE((SELECT created_at FROM playlists WHERE id = ?1), ?6), ?6)",
+                    params![
+                        pl.id,
+                        pl.name,
+                        pl.description,
+                        pl.thumbnail,
+                        pl.source_url,
+                        r_ts
+                    ],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM sync_tombstones WHERE entity_type = 'playlist' AND entity_id = ?1",
+                    params![pl.id],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                    params![pl.id],
+                );
+                for (pos, t) in pl.tracks.iter().enumerate() {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO playlist_tracks
+                         (playlist_id, position, track_id, title, artist, album, duration_sec, thumbnail)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            pl.id,
+                            pos as i64,
+                            t.id,
+                            t.title,
+                            t.artist,
+                            t.album,
+                            t.duration_sec,
+                            t.thumbnail
+                        ],
+                    );
+                }
+                changed = true;
+            }
+        }
+
+        // 3) History merge
+        for (track, ts) in &payload.history {
+            let r_ts = Self::norm_ts(*ts);
+            let local_ts: i64 = conn
+                .query_row(
+                    "SELECT played_at FROM history WHERE id = ?1",
+                    params![track.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(Self::norm_ts)
+                .unwrap_or(0);
+            if r_ts > local_ts {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO history (id, title, artist, album, duration_sec, thumbnail, played_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        track.id,
+                        track.title,
+                        track.artist,
+                        track.album,
+                        track.duration_sec,
+                        track.thumbnail,
+                        r_ts
+                    ],
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = conn.execute(
+                "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY played_at DESC LIMIT 60)",
+                [],
+            );
+        }
+
+        changed
     }
 
     pub fn save_download(
@@ -502,7 +929,6 @@ impl Database {
         if Path::new(&path).exists() {
             return Some(path);
         }
-        // Fallback check inside current downloads_dir (after legacy migration)
         if let Some(fname) = Path::new(&path).file_name() {
             let candidate = self.downloads_dir.join(fname);
             if candidate.exists() {

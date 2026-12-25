@@ -94,18 +94,28 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Initialize Tauri Android & Enable Local Audio Cleartext
+      - name: Initialize Tauri Android & Enable Local Audio Cleartext & Wi-Fi Permissions
         run: |
           npx tauri android init --ci
-          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           python3 -c '
+          import re
           p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           s = open(p).read()
           if "usesCleartextTraffic" in s:
-              import re
               s = re.sub(r"android:usesCleartextTraffic=\"[^\"]*\"", "android:usesCleartextTraffic=\"true\"", s)
           else:
               s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
+          perms = [
+              "android.permission.WAKE_LOCK",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+          ]
+          add_lines = ""
+          for perm in perms:
+              if perm not in s:
+                  add_lines += f"    <uses-permission android:name=\"{perm}\" />\n"
+          if add_lines:
+              s = s.replace("<application", add_lines + "    <application", 1)
           open(p, "w").write(s)
           '
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/

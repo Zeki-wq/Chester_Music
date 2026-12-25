@@ -91,6 +91,7 @@ export interface AppSettings {
   eqEnabled: boolean;
   eqPreset: string;
   eqBands: number[];
+  deviceName?: string;
 }
 
 export interface DeviceLinkInfo {
@@ -99,6 +100,52 @@ export interface DeviceLinkInfo {
   port: number;
   qrSvg: string;
   connectedClients: number;
+}
+
+export interface ConnectDevice {
+  id: string;
+  name: string;
+  platform: string;
+  ip: string;
+  port: number;
+  connected: boolean;
+  isPlaying: boolean;
+  currentTrack: Track | null;
+  positionSec: number;
+  durationSec: number;
+  volume: number;
+  lastSeen: number;
+}
+
+export interface ConnectStatus {
+  selfId: string;
+  selfName: string;
+  selfPlatform: string;
+  selfIp: string;
+  selfPort: number;
+  qrSvg: string;
+  peers: ConnectDevice[];
+}
+
+export interface ProfilePlaylistPreview {
+  id: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  url: string;
+  trackCount?: number | null;
+}
+
+export interface ProfileImportPreview {
+  source: "youtube" | "spotify" | string;
+  profileName: string;
+  playlists: ProfilePlaylistPreview[];
+}
+
+export interface ImportProgress {
+  current: number;
+  total: number;
+  stage: string;
 }
 
 export interface UpdateCheckResult {

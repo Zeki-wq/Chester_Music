@@ -129,6 +129,8 @@ pub struct AppSettings {
     pub eq_preset: String,
     #[serde(default = "default_eq_bands")]
     pub eq_bands: [f64; 5],
+    #[serde(default)]
+    pub device_name: String,
 }
 
 fn default_eq_preset() -> String {
@@ -154,6 +156,7 @@ impl Default for AppSettings {
             eq_enabled: false,
             eq_preset: default_eq_preset(),
             eq_bands: default_eq_bands(),
+            device_name: String::new(),
         }
     }
 }
@@ -180,6 +183,91 @@ pub struct DeviceLinkInfo {
     pub port: u16,
     pub qr_svg: String,
     pub connected_clients: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub ip: String,
+    pub port: u16,
+    pub connected: bool,
+    pub is_playing: bool,
+    pub current_track: Option<Track>,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub volume: f64,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectStatus {
+    pub self_id: String,
+    pub self_name: String,
+    pub self_platform: String,
+    pub self_ip: String,
+    pub self_port: u16,
+    pub qr_svg: String,
+    pub peers: Vec<ConnectDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLikedItem {
+    pub track: Track,
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlaylistItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub thumbnail: String,
+    pub source_url: Option<String>,
+    pub updated_at: i64,
+    pub deleted: bool,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySyncPayload {
+    pub liked: Vec<SyncLikedItem>,
+    pub playlists: Vec<SyncPlaylistItem>,
+    pub history: Vec<(Track, i64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePlaylistPreview {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+    pub url: String,
+    pub track_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileImportPreview {
+    pub source: String, // "youtube" | "spotify"
+    pub profile_name: String,
+    pub playlists: Vec<ProfilePlaylistPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    pub current: usize,
+    pub total: usize,
+    pub stage: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

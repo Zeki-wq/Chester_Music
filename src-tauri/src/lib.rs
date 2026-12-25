@@ -1,3 +1,4 @@
+mod connect;
 mod db;
 mod discord;
 mod import;
@@ -5,16 +6,18 @@ mod innertube;
 mod models;
 mod server;
 
+use connect::{current_platform, CONNECT_PORT};
 use db::Database;
 use discord::{DiscordCmd, DiscordRpc};
 use innertube::InnerTube;
 use models::{
-    AppSettings, ArtistProfile, DeviceLinkInfo, DownloadedTrack, HomeSection, LyricsResult,
-    PlayerState, Playlist, RemoteCollection, SearchResults, Track, UpdateCheckResult,
+    AppSettings, ArtistProfile, ConnectStatus, DeviceLinkInfo, DownloadedTrack, HomeSection,
+    LyricsResult, PlayerState, Playlist, ProfileImportPreview, RemoteCollection, SearchResults,
+    Track, UpdateCheckResult,
 };
 use server::LocalServerState;
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::OnceCell;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -31,13 +34,24 @@ pub struct AppState {
     pub server: OnceCell<LocalServerState>,
 }
 
+impl AppState {
+    fn trigger_library_sync(&self) {
+        if let Some(srv) = self.server.get() {
+            let hub = srv.connect.clone();
+            tauri::async_runtime::spawn(async move {
+                hub.broadcast_library_sync().await;
+            });
+        }
+    }
+}
+
 #[tauri::command]
 async fn get_server_port(state: State<'_, AppState>) -> Result<u16, String> {
     state
         .server
         .get()
         .map(|s| s.port)
-        .ok_or_else(|| "Local server not ready".to_string())
+        .ok_or_else(|| "Ses motoru hazırlanıyor".to_string())
 }
 
 #[tauri::command]
@@ -66,26 +80,7 @@ async fn get_new_releases(state: State<'_, AppState>) -> Result<Vec<HomeSection>
 
 #[tauri::command]
 fn get_platform() -> &'static str {
-    #[cfg(target_os = "android")]
-    {
-        "android"
-    }
-    #[cfg(target_os = "ios")]
-    {
-        "ios"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "windows"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "macos"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "linux"
-    }
+    current_platform()
 }
 
 #[tauri::command]
@@ -105,7 +100,10 @@ async fn get_collection(
     collection_id: String,
 ) -> Result<RemoteCollection, String> {
     let settings = state.db.get_settings();
-    state.yt.get_collection(&collection_id, settings.data_saver).await
+    state
+        .yt
+        .get_collection(&collection_id, settings.data_saver)
+        .await
 }
 
 #[tauri::command]
@@ -114,7 +112,10 @@ async fn get_remote_playlist(
     playlist_id: String,
 ) -> Result<(String, String, Vec<Track>), String> {
     let settings = state.db.get_settings();
-    state.yt.get_playlist(&playlist_id, settings.data_saver).await
+    state
+        .yt
+        .get_playlist(&playlist_id, settings.data_saver)
+        .await
 }
 
 #[tauri::command]
@@ -123,7 +124,10 @@ async fn get_radio_queue(
     video_id: String,
 ) -> Result<Vec<Track>, String> {
     let settings = state.db.get_settings();
-    state.yt.get_radio_queue(&video_id, settings.data_saver).await
+    state
+        .yt
+        .get_radio_queue(&video_id, settings.data_saver)
+        .await
 }
 
 #[tauri::command]
@@ -143,8 +147,17 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
-    state.discord.send(DiscordCmd::SetEnabled(settings.discord_rpc));
-    state.db.save_settings(&settings)
+    state
+        .discord
+        .send(DiscordCmd::SetEnabled(settings.discord_rpc));
+    let res = state.db.save_settings(&settings);
+    if let Some(srv) = state.server.get() {
+        let hub = srv.connect.clone();
+        tauri::async_runtime::spawn(async move {
+            hub.emit_status().await;
+        });
+    }
+    res
 }
 
 #[tauri::command]
@@ -154,7 +167,9 @@ fn get_liked_tracks(state: State<'_, AppState>) -> Vec<Track> {
 
 #[tauri::command]
 fn toggle_like(state: State<'_, AppState>, track: Track) -> Result<bool, String> {
-    state.db.toggle_like(&track)
+    let liked = state.db.toggle_like(&track)?;
+    state.trigger_library_sync();
+    Ok(liked)
 }
 
 #[tauri::command]
@@ -165,6 +180,7 @@ fn get_history(state: State<'_, AppState>) -> Vec<Track> {
 #[tauri::command]
 fn record_history(state: State<'_, AppState>, track: Track) {
     state.db.record_history(&track);
+    state.trigger_library_sync();
 }
 
 #[tauri::command]
@@ -174,12 +190,16 @@ fn get_playlists(state: State<'_, AppState>) -> Vec<Playlist> {
 
 #[tauri::command]
 fn create_playlist(state: State<'_, AppState>, name: String) -> Result<Playlist, String> {
-    state.db.create_playlist(name.trim(), "", "", None)
+    let pl = state.db.create_playlist(name.trim(), "", "", None)?;
+    state.trigger_library_sync();
+    Ok(pl)
 }
 
 #[tauri::command]
 fn delete_playlist(state: State<'_, AppState>, playlist_id: String) -> Result<(), String> {
-    state.db.delete_playlist(&playlist_id)
+    state.db.delete_playlist(&playlist_id)?;
+    state.trigger_library_sync();
+    Ok(())
 }
 
 #[tauri::command]
@@ -193,7 +213,9 @@ fn add_tracks_to_playlist(
     playlist_id: String,
     tracks: Vec<Track>,
 ) -> Result<usize, String> {
-    state.db.add_tracks_to_playlist(&playlist_id, &tracks)
+    let added = state.db.add_tracks_to_playlist(&playlist_id, &tracks)?;
+    state.trigger_library_sync();
+    Ok(added)
 }
 
 #[tauri::command]
@@ -202,17 +224,23 @@ fn remove_track_from_playlist(
     playlist_id: String,
     track_id: String,
 ) -> Result<(), String> {
-    state.db.remove_track_from_playlist(&playlist_id, &track_id)
+    state
+        .db
+        .remove_track_from_playlist(&playlist_id, &track_id)?;
+    state.trigger_library_sync();
+    Ok(())
 }
 
 #[tauri::command]
-async fn import_playlist_url(state: State<'_, AppState>, url: String) -> Result<Playlist, String> {
+async fn import_playlist_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Playlist, String> {
     let settings = state.db.get_settings();
     let (title, cover, tracks) =
-        import::import_playlist_from_url(&state.yt, &url, settings.data_saver).await?;
-    let mut pl = state
-        .db
-        .create_playlist(&title, "", &cover, Some(&url))?;
+        import::import_playlist_from_url(&state.yt, &url, settings.data_saver, &app).await?;
+    let mut pl = state.db.create_playlist(&title, "", &cover, Some(&url))?;
     let count = state.db.add_tracks_to_playlist(&pl.id, &tracks)?;
     pl.track_count = count;
     if pl.thumbnail.is_empty() {
@@ -220,7 +248,17 @@ async fn import_playlist_url(state: State<'_, AppState>, url: String) -> Result<
             pl.thumbnail = first.thumbnail.clone();
         }
     }
+    state.trigger_library_sync();
     Ok(pl)
+}
+
+#[tauri::command]
+async fn preview_profile_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<ProfileImportPreview, String> {
+    let settings = state.db.get_settings();
+    import::preview_profile_from_url(&state.yt, &url, settings.data_saver).await
 }
 
 #[tauri::command]
@@ -250,7 +288,56 @@ fn get_device_link_info(state: State<'_, AppState>) -> Result<DeviceLinkInfo, St
         .server
         .get()
         .map(|s| s.get_device_link_info())
-        .ok_or_else(|| "Yerel sunucu henüz hazır değil.".to_string())
+        .ok_or_else(|| "Bağlantı henüz hazır değil.".to_string())
+}
+
+#[tauri::command]
+async fn get_connect_status(state: State<'_, AppState>) -> Result<ConnectStatus, String> {
+    let srv = state
+        .server
+        .get()
+        .ok_or_else(|| "Bağlantı henüz hazır değil.".to_string())?;
+    Ok(srv.connect.get_status().await)
+}
+
+#[tauri::command]
+async fn connect_peer_address(state: State<'_, AppState>, address: String) -> Result<(), String> {
+    let srv = state
+        .server
+        .get()
+        .ok_or_else(|| "Bağlantı henüz hazır değil.".to_string())?;
+    let cleaned = address
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cleaned.is_empty() {
+        return Err("Geçerli bir cihaz adresi girin.".to_string());
+    }
+    let (ip, port) = if let Some((h, p)) = cleaned.rsplit_once(':') {
+        (h.to_string(), p.parse::<u16>().unwrap_or(CONNECT_PORT))
+    } else {
+        (cleaned.to_string(), CONNECT_PORT)
+    };
+    srv.connect.spawn_outbound_connect(ip, port);
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_peer_command(
+    state: State<'_, AppState>,
+    peer_id: String,
+    cmd: serde_json::Value,
+) -> Result<(), String> {
+    let srv = state
+        .server
+        .get()
+        .ok_or_else(|| "Bağlantı henüz hazır değil.".to_string())?;
+    srv.connect.send_command_to_peer(&peer_id, cmd).await
 }
 
 #[tauri::command]
@@ -259,14 +346,16 @@ fn get_downloads(state: State<'_, AppState>) -> Vec<DownloadedTrack> {
 }
 
 #[tauri::command]
-async fn download_track(state: State<'_, AppState>, track: Track) -> Result<DownloadedTrack, String> {
+async fn download_track(
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<DownloadedTrack, String> {
     let settings = state.db.get_settings();
     let info = state
         .yt
         .resolve_stream(&track.id, &settings.audio_quality)
         .await?;
 
-    // Download in bounded 512KB chunks (YouTube rejects open-ended requests with 403)
     const CHUNK: u64 = 512 * 1024;
     let mut all_bytes: Vec<u8> = Vec::new();
     let mut offset: u64 = 0;
@@ -283,7 +372,7 @@ async fn download_track(state: State<'_, AppState>, track: Track) -> Result<Down
 
         let resp = state
             .yt
-            .http_client()
+            .stream_http_client()
             .get(&info.stream_url)
             .header(reqwest::header::USER_AGENT, &info.user_agent)
             .header(reqwest::header::RANGE, format!("bytes={}-{}", offset, end))
@@ -323,7 +412,11 @@ async fn download_track(state: State<'_, AppState>, track: Track) -> Result<Down
         }
     }
 
-    let ext = if info.mime_type.contains("webm") { "webm" } else { "m4a" };
+    let ext = if info.mime_type.contains("webm") {
+        "webm"
+    } else {
+        "m4a"
+    };
     let file_path = state.db.downloads_dir.join(format!("{}.{}", track.id, ext));
     tokio::fs::write(&file_path, &all_bytes)
         .await
@@ -342,12 +435,15 @@ fn delete_download(state: State<'_, AppState>, video_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-async fn download_and_install_update(state: State<'_, AppState>, url: String) -> Result<(), String> {
+async fn download_and_install_update(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
     let resp = state
         .yt
         .http_client()
         .get(&url)
-        .header("User-Agent", "ChesterMusic/3.1")
+        .header("User-Agent", "ChesterMusic/4.0")
         .send()
         .await
         .map_err(|e| format!("Güncelleme indirilemedi: {}", e))?;
@@ -377,14 +473,14 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
         .http_client()
         .get("https://api.github.com/repos/Zeki-wq/Chester_Music/releases/latest")
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "ChesterMusic/3.7")
+        .header("User-Agent", "ChesterMusic/4.0")
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         return Err(format!(
-            "Güncelleme sunucusuna ulaşılamadı (HTTP {})",
+            "Güncelleme kontrol edilemedi (HTTP {})",
             resp.status().as_u16()
         ));
     }
@@ -457,14 +553,11 @@ pub fn run() {
     }
 
     builder = builder.setup(move |app| {
-        let data_dir = app
-            .path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join("ChesterMusic")
-            });
+        let data_dir = app.path().app_local_data_dir().unwrap_or_else(|_| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("ChesterMusic")
+        });
         let db = Arc::new(Database::open_in(data_dir).expect("Failed to open Chester Music database"));
         let settings = db.get_settings();
         let discord = Arc::new(DiscordRpc::new(settings.discord_rpc));
@@ -492,7 +585,8 @@ pub fn run() {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let show_i = MenuItem::with_id(app, "show", "Chester Music'i Aç", true, None::<&str>)?;
-            let toggle_i = MenuItem::with_id(app, "toggle", "Oynat / Duraklat", true, None::<&str>)?;
+            let toggle_i =
+                MenuItem::with_id(app, "toggle", "Oynat / Duraklat", true, None::<&str>)?;
             let next_i = MenuItem::with_id(app, "next", "Sonraki Şarkı", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &toggle_i, &next_i, &quit_i])?;
@@ -581,8 +675,12 @@ pub fn run() {
             add_tracks_to_playlist,
             remove_track_from_playlist,
             import_playlist_url,
+            preview_profile_url,
             sync_player_state,
             get_device_link_info,
+            get_connect_status,
+            connect_peer_address,
+            send_peer_command,
             get_downloads,
             download_track,
             delete_download,

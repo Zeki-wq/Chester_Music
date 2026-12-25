@@ -2,11 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   ArtistProfile,
+  ConnectStatus,
   DeviceLinkInfo,
   DownloadedTrack,
   HomeSection,
   LyricsResult,
   Playlist,
+  ProfileImportPreview,
   RemoteCollection,
   SearchResults,
   Track,
@@ -48,6 +50,7 @@ export const api = {
   removeTrackFromPlaylist: (playlistId: string, trackId: string) =>
     invoke<void>("remove_track_from_playlist", { playlistId, trackId }),
   importPlaylistUrl: (url: string) => invoke<Playlist>("import_playlist_url", { url }),
+  previewProfileUrl: (url: string) => invoke<ProfileImportPreview>("preview_profile_url", { url }),
 
   getDownloads: () => invoke<DownloadedTrack[]>("get_downloads"),
   downloadTrack: (track: Track) => invoke<DownloadedTrack>("download_track", { track }),
@@ -55,6 +58,11 @@ export const api = {
 
   syncPlayerState: (playerState: unknown) => invoke<void>("sync_player_state", { playerState }),
   getDeviceLinkInfo: () => invoke<DeviceLinkInfo>("get_device_link_info"),
+  getConnectStatus: () => invoke<ConnectStatus>("get_connect_status"),
+  connectPeerAddress: (address: string) => invoke<void>("connect_peer_address", { address }),
+  sendPeerCommand: (peerId: string, cmd: Record<string, unknown>) =>
+    invoke<void>("send_peer_command", { peerId, cmd }),
+
   checkUpdates: () => invoke<UpdateCheckResult>("check_updates"),
   downloadAndInstallUpdate: (url: string) => invoke<void>("download_and_install_update", { url }),
 };
@@ -87,4 +95,43 @@ export function parseLrc(lrc: string): LyricLine[] {
     }
   }
   return lines;
+}
+
+/** Lightweight artwork dominant-color sampler (<2ms, zero deps) for subtle ambient page tinting. */
+export function sampleArtworkTint(url: string | undefined | null): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!url) return resolve(null);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 12;
+        canvas.height = 12;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(null);
+        ctx.drawImage(img, 0, 0, 12, 12);
+        const data = ctx.getImageData(0, 0, 12, 12).data;
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const lum = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+          if (lum > 24 && lum < 230) {
+            r += data[i];
+            g += data[i + 1];
+            b += data[i + 2];
+            count++;
+          }
+        }
+        if (count === 0) return resolve(null);
+        resolve(`rgba(${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)}, 0.24)`);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }

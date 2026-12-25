@@ -1,7 +1,8 @@
 use crate::models::{
-    ArtistProfile, HomeCard, HomeSection, LyricsResult, RemoteCollection, SearchResults,
-    StreamInfo, Track,
+    ArtistProfile, HomeCard, HomeSection, LyricsResult, ProfileImportPreview,
+    ProfilePlaylistPreview, RemoteCollection, SearchResults, StreamInfo, Track,
 };
+use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,7 @@ struct RemoteEngineConfig {
 #[derive(Clone)]
 pub struct InnerTube {
     client: Client,
+    stream_client: Client,
     stream_cache: Arc<RwLock<HashMap<String, (StreamInfo, i64)>>>,
     visitor_data: Arc<RwLock<(String, i64)>>,
     remote_clients: Arc<RwLock<(Vec<RemoteClientDef>, i64)>>,
@@ -50,8 +52,16 @@ impl InnerTube {
             .build()
             .expect("HTTP client init failed");
 
+        let stream_client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("Stream HTTP client init failed");
+
         Self {
             client,
+            stream_client,
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
             visitor_data: Arc::new(RwLock::new((String::new(), 0))),
             remote_clients: Arc::new(RwLock::new((Self::default_clients(), 0))),
@@ -165,6 +175,289 @@ impl InnerTube {
 
     pub fn http_client(&self) -> &Client {
         &self.client
+    }
+
+    pub fn stream_http_client(&self) -> &Client {
+        &self.stream_client
+    }
+
+    /// Targeted official Songs-only search for accurate playlist matching.
+    pub async fn search_songs_only(&self, query: &str, data_saver: bool) -> Result<Vec<Track>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let song_json = self
+            .post_ytm(
+                "search",
+                json!({ "query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV" }),
+            )
+            .await?;
+        let mut tracks = Vec::new();
+        Self::extract_tracks_recursive(&song_json, &mut tracks, data_saver);
+        let mut seen = HashSet::new();
+        tracks.retain(|t| seen.insert(t.id.clone()));
+        tracks.truncate(15);
+        Ok(tracks)
+    }
+
+    /// Resolve public playlists from a YouTube / YouTube Music profile or channel URL.
+    pub async fn get_channel_playlists(
+        &self,
+        url: &str,
+        data_saver: bool,
+    ) -> Result<ProfileImportPreview, String> {
+        let trimmed = url.trim();
+        let mut channel_id: Option<String> = None;
+
+        // Direct UC... channel id in URL
+        let uc_re = Regex::new(r"(UC[a-zA-Z0-9_-]{20,})").unwrap();
+        if let Some(c) = uc_re.captures(trimmed).and_then(|c| c.get(1)) {
+            channel_id = Some(c.as_str().to_string());
+        }
+
+        // Resolve @handle or custom URL via YouTube resolve_url API
+        if channel_id.is_none() {
+            let resolve_body = json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250201.00.00",
+                        "hl": "tr",
+                        "gl": "TR"
+                    }
+                },
+                "url": trimmed
+            });
+            if let Ok(resp) = self
+                .client
+                .post("https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .json(&resolve_body)
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(bid) = val
+                        .pointer("/endpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                    {
+                        if bid.starts_with("UC") {
+                            channel_id = Some(bid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let cid = channel_id
+            .ok_or_else(|| "YouTube profili/kanalı bulunamadı. Geçerli bir kanal linki girin.".to_string())?;
+
+        // Fetch channel Playlists tab via YouTube WEB browse API
+        let browse_body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250201.00.00",
+                    "hl": "tr",
+                    "gl": "TR"
+                }
+            },
+            "browseId": cid,
+            "params": "EglwbGF5bGlzdHPyBgQKAkIA"
+        });
+
+        let resp = self
+            .client
+            .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .json(&browse_body)
+            .send()
+            .await
+            .map_err(|e| format!("YouTube profiline ulaşılamadı: {}", e))?;
+
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Profil verisi okunamadı: {}", e))?;
+
+        let profile_name = data
+            .pointer("/metadata/channelMetadataRenderer/title")
+            .or_else(|| data.pointer("/header/pageHeaderRenderer/pageTitle"))
+            .or_else(|| data.pointer("/header/c4TabbedHeaderRenderer/title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("YouTube Profili")
+            .to_string();
+
+        let mut playlists = Vec::new();
+        Self::extract_web_playlists_recursive(&data, &mut playlists, data_saver);
+
+        // Also check YTM browse for channel playlists if WEB returned empty
+        if playlists.is_empty() {
+            if let Ok(ytm_data) = self.post_ytm("browse", json!({ "browseId": cid })).await {
+                let mut dummy_a = Vec::new();
+                let mut dummy_al = Vec::new();
+                let mut ytm_pls = Vec::new();
+                Self::extract_browse_cards_recursive(
+                    &ytm_data,
+                    &mut dummy_a,
+                    &mut dummy_al,
+                    &mut ytm_pls,
+                    data_saver,
+                );
+                let mut sections = Vec::new();
+                Self::extract_home_sections(&ytm_data, &mut sections, data_saver);
+                for s in sections {
+                    for item in s.items {
+                        if item.kind == "playlist" {
+                            ytm_pls.push(item);
+                        }
+                    }
+                }
+                for p in ytm_pls {
+                    let clean_id = p.id.strip_prefix("VL").unwrap_or(&p.id).to_string();
+                    playlists.push(ProfilePlaylistPreview {
+                        id: clean_id.clone(),
+                        title: p.title,
+                        subtitle: p.subtitle,
+                        thumbnail: p.thumbnail,
+                        url: format!("https://music.youtube.com/playlist?list={}", clean_id),
+                        track_count: None,
+                    });
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        playlists.retain(|p| seen.insert(p.id.clone()));
+
+        if playlists.is_empty() {
+            return Err("Bu profilde herkese açık çalma listesi bulunamadı.".to_string());
+        }
+
+        Ok(ProfileImportPreview {
+            source: "youtube".to_string(),
+            profile_name,
+            playlists,
+        })
+    }
+
+    fn extract_web_playlists_recursive(
+        val: &Value,
+        out: &mut Vec<ProfilePlaylistPreview>,
+        data_saver: bool,
+    ) {
+        match val {
+            Value::Object(map) => {
+                // Classic gridPlaylistRenderer
+                if let Some(gpr) = map.get("gridPlaylistRenderer") {
+                    if let Some(pid) = gpr.get("playlistId").and_then(|v| v.as_str()) {
+                        let title = gpr
+                            .pointer("/title/runs/0/text")
+                            .or_else(|| gpr.pointer("/title/simpleText"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Çalma Listesi")
+                            .to_string();
+                        let count = gpr
+                            .pointer("/videoCountShortText/simpleText")
+                            .or_else(|| gpr.pointer("/videoCountText/runs/0/text"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<usize>().ok());
+                        let thumb = Self::find_best_thumbnail(
+                            gpr.pointer("/thumbnail/thumbnails").unwrap_or(&Value::Null),
+                            data_saver,
+                        );
+                        out.push(ProfilePlaylistPreview {
+                            id: pid.to_string(),
+                            title,
+                            subtitle: count.map(|c| format!("{} şarkı", c)).unwrap_or_default(),
+                            thumbnail: thumb,
+                            url: format!("https://www.youtube.com/playlist?list={}", pid),
+                            track_count: count,
+                        });
+                    }
+                }
+                // Modern lockupViewModel (YouTube 2024-2026 playlists grid)
+                if let Some(lvm) = map.get("lockupViewModel") {
+                    let ctype = lvm.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
+                    if ctype.contains("PLAYLIST") {
+                        if let Some(pid) = lvm.get("contentId").and_then(|v| v.as_str()) {
+                            let title = lvm
+                                .pointer("/metadata/lockupMetadataViewModel/title/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Çalma Listesi")
+                                .to_string();
+                            let thumb = lvm
+                                .pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| arr.last())
+                                .and_then(|s| s.get("url"))
+                                .and_then(|u| u.as_str())
+                                .map(|u| Self::optimize_thumbnail(u, data_saver))
+                                .unwrap_or_default();
+                            let badge = lvm
+                                .pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/overlays/0/thumbnailOverlayBadgeViewModel/thumbnailBadges/0/thumbnailBadgeViewModel/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let count = badge
+                                .chars()
+                                .filter(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<usize>()
+                                .ok();
+                            out.push(ProfilePlaylistPreview {
+                                id: pid.to_string(),
+                                title,
+                                subtitle: if !badge.is_empty() { badge.to_string() } else { String::new() },
+                                thumbnail: thumb,
+                                url: format!("https://www.youtube.com/playlist?list={}", pid),
+                                track_count: count,
+                            });
+                        }
+                    }
+                }
+                for v in map.values() {
+                    Self::extract_web_playlists_recursive(v, out, data_saver);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::extract_web_playlists_recursive(v, out, data_saver);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_continuation_token(val: &Value) -> Option<String> {
+        match val {
+            Value::Object(map) => {
+                if let Some(tok) = map
+                    .pointer("/continuationEndpoint/continuationCommand/token")
+                    .or_else(|| map.pointer("/nextContinuationData/continuation"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+                for v in map.values() {
+                    if let Some(found) = Self::find_continuation_token(v) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    if let Some(found) = Self::find_continuation_token(v) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     pub async fn invalidate_stream(&self, video_id: &str) {
@@ -482,6 +775,29 @@ impl InnerTube {
 
         let mut tracks = Vec::new();
         Self::extract_tracks_recursive(&data, &mut tracks, data_saver);
+
+        // Follow playlist continuations so large playlists (>100 tracks) import completely
+        let mut next_token = Self::find_continuation_token(&data);
+        let mut pages = 0;
+        while let Some(tok) = next_token {
+            if pages >= 5 || tracks.len() >= 500 {
+                break;
+            }
+            pages += 1;
+            let Ok(cont_data) = self
+                .post_ytm("browse", json!({ "continuation": tok }))
+                .await
+            else {
+                break;
+            };
+            let before = tracks.len();
+            Self::extract_tracks_recursive(&cont_data, &mut tracks, data_saver);
+            if tracks.len() == before {
+                break;
+            }
+            next_token = Self::find_continuation_token(&cont_data);
+        }
+
         let mut seen = HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
 
@@ -599,6 +915,29 @@ impl InnerTube {
 
         let mut tracks = Vec::new();
         Self::extract_tracks_recursive(&data, &mut tracks, data_saver);
+
+        // Follow playlist continuations so large playlists (>100 tracks) import completely
+        let mut next_token = Self::find_continuation_token(&data);
+        let mut pages = 0;
+        while let Some(tok) = next_token {
+            if pages >= 5 || tracks.len() >= 500 {
+                break;
+            }
+            pages += 1;
+            let Ok(cont_data) = self
+                .post_ytm("browse", json!({ "continuation": tok }))
+                .await
+            else {
+                break;
+            };
+            let before = tracks.len();
+            Self::extract_tracks_recursive(&cont_data, &mut tracks, data_saver);
+            if tracks.len() == before {
+                break;
+            }
+            next_token = Self::find_continuation_token(&cont_data);
+        }
+
         let mut seen = HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
 
@@ -696,7 +1035,17 @@ impl InnerTube {
         video_id: &str,
         quality: &str,
     ) -> Result<StreamInfo, String> {
-        let cache_key = format!("{}:{}", video_id, quality);
+        self.resolve_stream_with_format(video_id, quality, false).await
+    }
+
+    pub async fn resolve_stream_with_format(
+        &self,
+        video_id: &str,
+        quality: &str,
+        prefer_webm: bool,
+    ) -> Result<StreamInfo, String> {
+        let fmt_key = if prefer_webm { "webm" } else { "mp4" };
+        let cache_key = format!("{}:{}:{}", video_id, quality, fmt_key);
         let now = chrono::Utc::now().timestamp();
         {
             let cache = self.stream_cache.read().await;
@@ -792,13 +1141,21 @@ impl InnerTube {
                     .collect();
 
                 if !audio_formats.is_empty() {
-                    let mp4_formats: Vec<_> = audio_formats
-                        .iter()
-                        .filter(|a| a.2.contains("mp4"))
-                        .cloned()
-                        .collect();
-                    let mut pool = if !mp4_formats.is_empty() {
-                        mp4_formats
+                    let preferred_formats: Vec<_> = if prefer_webm {
+                        audio_formats
+                            .iter()
+                            .filter(|a| a.2.contains("webm"))
+                            .cloned()
+                            .collect()
+                    } else {
+                        audio_formats
+                            .iter()
+                            .filter(|a| a.2.contains("mp4"))
+                            .cloned()
+                            .collect()
+                    };
+                    let mut pool = if !preferred_formats.is_empty() {
+                        preferred_formats
                     } else {
                         audio_formats
                     };

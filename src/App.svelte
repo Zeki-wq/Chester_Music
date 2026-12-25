@@ -36,7 +36,6 @@
     Music,
     Download,
     MoreHorizontal,
-    Sliders,
     Maximize2,
     Minimize2,
     RefreshCw,
@@ -48,17 +47,22 @@
     Disc3,
     User,
     Library,
+    Link2,
+    Laptop,
   } from "lucide-svelte";
-  import { api, formatBytes, formatTime, parseLrc } from "./api";
+  import { api, formatBytes, formatTime, parseLrc, sampleArtworkTint } from "./api";
   import type {
     AppSettings,
     ArtistProfile,
-    DeviceLinkInfo,
+    ConnectDevice,
+    ConnectStatus,
     DownloadedTrack,
     HomeCard,
     HomeSection,
+    ImportProgress,
     LyricsResult,
     Playlist,
+    ProfileImportPreview,
     RemoteCollection,
     SearchResults,
     Track,
@@ -145,6 +149,7 @@
     eqEnabled: false,
     eqPreset: "flat",
     eqBands: [0, 0, 0, 0, 0],
+    deviceName: "",
   });
 
   let homeSections = $state<HomeSection[]>([]);
@@ -208,10 +213,58 @@
   let shuffle = $state(false);
   let repeat = $state<"off" | "all" | "one">("off");
 
+  let streamRetryCount = 0;
+  let streamUseWebm = false;
+  let lastGoodTime = 0;
+  let pendingSeekSec = 0;
+  let lastStateSyncAt = 0;
+
   let currentTrack = $derived(queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null);
   let likedSet = $derived(new Set(likedTracks.map((t) => t.id)));
   let downloadedSet = $derived(new Set(downloads.map((d) => d.track.id)));
   let totalDownloadBytes = $derived(downloads.reduce((acc, d) => acc + d.fileSize, 0));
+
+  // Chester Connect (Spotify Connect style bidirectional control & library sync)
+  let connectStatus = $state<ConnectStatus | null>(null);
+  let connectedPeers = $derived(connectStatus?.peers.filter((p) => p.connected) ?? []);
+  let activeRemotePeer = $derived(!isPlaying ? (connectedPeers.find((p) => p.isPlaying) ?? null) : null);
+  let controllingRemote = $derived(activeRemotePeer !== null && !isPlaying);
+
+  let displayTrack = $derived(controllingRemote ? activeRemotePeer!.currentTrack : currentTrack);
+  let displayPlaying = $derived(controllingRemote ? activeRemotePeer!.isPlaying : isPlaying);
+  let displayTime = $derived(controllingRemote ? activeRemotePeer!.positionSec : currentTime);
+  let displayDuration = $derived(
+    controllingRemote
+      ? activeRemotePeer!.durationSec || activeRemotePeer!.currentTrack?.durationSec || 0
+      : duration
+  );
+  let displayVolume = $derived(controllingRemote ? activeRemotePeer!.volume : muted ? 0 : volume);
+
+  let seekPct = $derived(displayDuration > 0 ? Math.min(100, (displayTime / displayDuration) * 100) : 0);
+  let volPct = $derived(Math.min(100, Math.max(0, displayVolume * 100)));
+
+  // Artwork ambient tinting
+  let npTint = $state<string | null>(null);
+  let pageTint = $state<string | null>(null);
+
+  $effect(() => {
+    const thumb = displayTrack?.thumbnail;
+    sampleArtworkTint(thumb).then((t) => (npTint = t));
+  });
+
+  $effect(() => {
+    const thumb =
+      view.type === "artist"
+        ? artistProfile?.thumbnail
+        : view.type === "playlist"
+          ? view.thumbnail
+          : null;
+    if (!thumb) {
+      pageTint = null;
+    } else {
+      sampleArtworkTint(thumb).then((t) => (pageTint = t));
+    }
+  });
 
   // Lyrics
   let lyrics = $state<LyricsResult | null>(null);
@@ -229,13 +282,21 @@
 
   // Modals & menus
   let showImportModal = $state(false);
+  let importTab = $state<"playlist" | "profile" | "new">("playlist");
   let importUrl = $state("");
   let importLoading = $state(false);
   let importError = $state("");
+  let importProgress = $state<ImportProgress | null>(null);
+  let profileUrl = $state("");
+  let profileLoading = $state(false);
+  let profilePreview = $state<ProfileImportPreview | null>(null);
+  let selectedProfileIds = $state<Set<string>>(new Set());
   let newPlaylistName = $state("");
 
-  let showDeviceModal = $state(false);
-  let deviceInfo = $state<DeviceLinkInfo | null>(null);
+  let showConnectModal = $state(false);
+  let showManualConnect = $state(false);
+  let manualAddress = $state("");
+  let connectingManual = $state(false);
 
   let updateInfo = $state<UpdateCheckResult | null>(null);
   let checkingUpdate = $state(false);
@@ -364,10 +425,17 @@
     return 0;
   }
 
-  async function playTrack(track: Track, newQueue?: Track[], startIndex = 0, preserveUserQueue = false) {
+  async function playTrack(
+    track: Track,
+    newQueue?: Track[],
+    startIndex = 0,
+    preserveUserQueue = false,
+    startAtSec = 0,
+    autoPlay = true
+  ) {
     const port = await ensureServerPort();
     if (!port) {
-      showToast("Ses motoru hazırlanıyor...");
+      showToast("Hazırlanıyor...");
       return;
     }
 
@@ -396,19 +464,29 @@
     const active = queue[queueIndex];
     if (!active) return;
 
+    streamRetryCount = 0;
+    streamUseWebm = false;
+    lastGoodTime = startAtSec;
+    pendingSeekSec = startAtSec;
+
     isBuffering = true;
-    currentTime = 0;
+    currentTime = startAtSec;
     duration = active.durationSec || 0;
 
     const url = `http://127.0.0.1:${port}/stream/${encodeURIComponent(active.id)}?quality=${encodeURIComponent(settings.audioQuality)}`;
     audioEl.src = url;
     audioEl.load();
     audioEl.volume = muted ? 0 : volume;
-    audioEl.play().catch((err) => {
+    if (autoPlay) {
+      audioEl.play().catch((err) => {
+        if (err?.name === "AbortError") return;
+        isBuffering = false;
+        handleAudioError();
+      });
+    } else {
       isBuffering = false;
-      console.error("Audio play error:", err);
-      showToast(`Şarkı başlatılamadı: ${err?.name || "akış hatası"}`);
-    });
+      isPlaying = false;
+    }
 
     api.recordHistory(active).then(async () => {
       history = await api.getHistory();
@@ -433,7 +511,57 @@
     syncState();
   }
 
+  function stopLocalPlayback() {
+    if (!audioEl) return;
+    audioEl.pause();
+    audioEl.removeAttribute("src");
+    audioEl.load();
+    isPlaying = false;
+    isBuffering = false;
+    currentTime = 0;
+    duration = 0;
+    lastGoodTime = 0;
+    pendingSeekSec = 0;
+    queue = [];
+    queueIndex = -1;
+    userQueuedCount = 0;
+    syncState();
+  }
+
+  function handleAudioError() {
+    if (!currentTrack || !serverPort) return;
+    const resumeAt = Math.max(lastGoodTime, audioEl?.currentTime || 0);
+    if (streamRetryCount === 0) {
+      streamRetryCount = 1;
+      pendingSeekSec = resumeAt;
+      isBuffering = true;
+      const url = `http://127.0.0.1:${serverPort}/stream/${encodeURIComponent(currentTrack.id)}?quality=${encodeURIComponent(settings.audioQuality)}&_r=1`;
+      audioEl.src = url;
+      audioEl.load();
+      audioEl.play().catch(() => {});
+      return;
+    }
+    if (streamRetryCount === 1 && !streamUseWebm) {
+      streamRetryCount = 2;
+      streamUseWebm = true;
+      pendingSeekSec = resumeAt;
+      isBuffering = true;
+      const url = `http://127.0.0.1:${serverPort}/stream/${encodeURIComponent(currentTrack.id)}?quality=${encodeURIComponent(settings.audioQuality)}&format=webm&_r=2`;
+      audioEl.src = url;
+      audioEl.load();
+      audioEl.play().catch(() => {});
+      return;
+    }
+    isBuffering = false;
+    isPlaying = false;
+    showToast("Şarkı şu an çalınamıyor");
+  }
+
   function togglePlay() {
+    if (controllingRemote && activeRemotePeer) {
+      api.sendPeerCommand(activeRemotePeer.id, { type: "toggle" }).catch(() => {});
+      return;
+    }
     if (!currentTrack) return;
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
@@ -446,6 +574,10 @@
   }
 
   function playNext() {
+    if (controllingRemote && activeRemotePeer) {
+      api.sendPeerCommand(activeRemotePeer.id, { type: "next" }).catch(() => {});
+      return;
+    }
     if (queue.length === 0) return;
     if (repeat === "one") {
       audioEl.currentTime = 0;
@@ -466,6 +598,10 @@
   }
 
   function playPrev() {
+    if (controllingRemote && activeRemotePeer) {
+      api.sendPeerCommand(activeRemotePeer.id, { type: "prev" }).catch(() => {});
+      return;
+    }
     if (queue.length === 0) return;
     if (currentTime > 3) {
       audioEl.currentTime = 0;
@@ -473,6 +609,109 @@
     }
     const prevIdx = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
     playTrack(queue[prevIdx], queue, prevIdx, true);
+  }
+
+  function seekTo(sec: number) {
+    if (controllingRemote && activeRemotePeer) {
+      api.sendPeerCommand(activeRemotePeer.id, { type: "seek", value: sec }).catch(() => {});
+      return;
+    }
+    if (!audioEl || !currentTrack) return;
+    audioEl.currentTime = sec;
+    currentTime = sec;
+    lastGoodTime = sec;
+    syncState();
+  }
+
+  function setVolumeLevel(val: number) {
+    const clamped = Math.max(0, Math.min(1, val));
+    if (controllingRemote && activeRemotePeer) {
+      api.sendPeerCommand(activeRemotePeer.id, { type: "volume", value: clamped }).catch(() => {});
+      return;
+    }
+    volume = clamped;
+    muted = false;
+    if (audioEl) audioEl.volume = clamped;
+    syncState();
+  }
+
+  function toggleMute() {
+    if (controllingRemote && activeRemotePeer) {
+      const next = activeRemotePeer.volume > 0 ? 0 : 0.8;
+      api.sendPeerCommand(activeRemotePeer.id, { type: "volume", value: next }).catch(() => {});
+      return;
+    }
+    muted = !muted;
+    if (audioEl) audioEl.volume = muted ? 0 : volume;
+    syncState();
+  }
+
+  async function handoffToPeer(peer: ConnectDevice) {
+    if (!currentTrack) {
+      showToast("Önce bir şarkı başlat");
+      return;
+    }
+    const snapPos = audioEl?.currentTime || currentTime;
+    const snapQueue = queue.slice(0, 30);
+    const snapIdx = Math.max(0, queueIndex);
+    try {
+      await api.sendPeerCommand(peer.id, {
+        type: "handoff",
+        track: currentTrack,
+        queue: snapQueue,
+        queueIndex: snapIdx,
+        positionSec: snapPos,
+        isPlaying: true,
+        volume,
+      });
+      if (audioEl) audioEl.pause();
+      isPlaying = false;
+      syncState();
+      showConnectModal = false;
+      showToast(`${peer.name} cihazına aktarıldı`);
+    } catch {
+      showToast("Cihaza aktarılamadı");
+    }
+  }
+
+  async function pullPlaybackHere(peer: ConnectDevice) {
+    if (!peer.currentTrack) return;
+    const track = peer.currentTrack;
+    const pos = peer.positionSec || 0;
+    await api.sendPeerCommand(peer.id, { type: "stop" }).catch(() => {});
+    showConnectModal = false;
+    await playTrack(track, [track], 0, false, pos, true);
+    showToast("Bu cihazda çalınıyor");
+  }
+
+  async function stopRemoteDevice(peer: ConnectDevice) {
+    try {
+      await api.sendPeerCommand(peer.id, { type: "stop" });
+      showToast(`${peer.name} durduruldu`);
+    } catch {
+      showToast("Komut gönderilemedi");
+    }
+  }
+
+  async function refreshConnectStatus() {
+    try {
+      connectStatus = await api.getConnectStatus();
+    } catch {}
+  }
+
+  async function handleManualConnect() {
+    if (!manualAddress.trim()) return;
+    connectingManual = true;
+    try {
+      await api.connectPeerAddress(manualAddress.trim());
+      manualAddress = "";
+      showToast("Cihaza bağlanılıyor...");
+      setTimeout(refreshConnectStatus, 1200);
+    } catch (e: any) {
+      showToast(String(e));
+    } finally {
+      connectingManual = false;
+    }
   }
 
   function addToQueue(track: Track, next = false) {
@@ -782,21 +1021,88 @@
   }
 
   async function handleImportPlaylist() {
-    if (!importUrl.trim()) return;
+    const trimmed = importUrl.trim();
+    if (!trimmed) return;
+    // If user pasted a profile URL into the playlist tab, seamlessly switch to Profile tab & preview it!
+    if (
+      (trimmed.includes("spotify.com/user/") && !trimmed.includes("/playlist/")) ||
+      ((trimmed.includes("youtube.com/@") || trimmed.includes("youtube.com/channel/")) && !trimmed.includes("list="))
+    ) {
+      importTab = "profile";
+      profileUrl = trimmed;
+      await handlePreviewProfile();
+      return;
+    }
+
     importLoading = true;
     importError = "";
+    importProgress = { current: 0, total: 0, stage: "Liste hazırlanıyor..." };
     try {
-      const pl = await api.importPlaylistUrl(importUrl.trim());
+      const pl = await api.importPlaylistUrl(trimmed);
       playlists = await api.getPlaylists();
       importUrl = "";
+      importProgress = null;
       showImportModal = false;
-      showToast(`"${pl.name}" içe aktarıldı (${pl.trackCount} şarkı)`);
+      showToast(`"${pl.name}" eklendi (${pl.trackCount} şarkı)`);
       openPlaylist(pl);
     } catch (e: any) {
       importError = String(e);
     } finally {
       importLoading = false;
+      importProgress = null;
     }
+  }
+
+  async function handlePreviewProfile() {
+    if (!profileUrl.trim()) return;
+    profileLoading = true;
+    importError = "";
+    profilePreview = null;
+    try {
+      const res = await api.previewProfileUrl(profileUrl.trim());
+      profilePreview = res;
+      selectedProfileIds = new Set(res.playlists.map((p) => p.id));
+    } catch (e: any) {
+      importError = String(e);
+    } finally {
+      profileLoading = false;
+    }
+  }
+
+  async function handleImportSelectedProfilePlaylists() {
+    if (!profilePreview) return;
+    const chosen = profilePreview.playlists.filter((p) => selectedProfileIds.has(p.id));
+    if (chosen.length === 0) return;
+    importLoading = true;
+    importError = "";
+    let importedCount = 0;
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        importProgress = {
+          current: i,
+          total: chosen.length,
+          stage: `${chosen[i].title} aktarılıyor (${i + 1}/${chosen.length})...`,
+        };
+        try {
+          await api.importPlaylistUrl(chosen[i].url);
+          importedCount++;
+        } catch {}
+      }
+      playlists = await api.getPlaylists();
+      profilePreview = null;
+      profileUrl = "";
+      showImportModal = false;
+      showToast(importedCount > 0 ? `${importedCount} çalma listesi eklendi` : "Listeler aktarılamadı");
+    } finally {
+      importLoading = false;
+      importProgress = null;
+    }
+  }
+
+  function openImportModal(tab: "playlist" | "profile" | "new" = "playlist") {
+    importTab = tab;
+    importError = "";
+    showImportModal = true;
   }
 
   async function handleCreatePlaylist() {
@@ -809,13 +1115,10 @@
     openPlaylist(pl);
   }
 
-  async function openDeviceModal() {
-    showDeviceModal = true;
-    try {
-      deviceInfo = await api.getDeviceLinkInfo();
-    } catch {
-      deviceInfo = null;
-    }
+  async function openConnectModal() {
+    showConnectModal = true;
+    showManualConnect = false;
+    await refreshConnectStatus();
   }
 
   async function handleCheckUpdates(manual = false) {
@@ -909,6 +1212,7 @@
     applyTheme(loadedSettings);
 
     await ensureServerPort();
+    refreshConnectStatus();
 
     const [liked, hist, pls, dls] = await Promise.all([
       api.getLikedTracks(),
@@ -941,16 +1245,73 @@
       })
       .catch(() => {});
 
+    listen<ConnectStatus>("connect-status-changed", (event) => {
+      connectStatus = event.payload;
+    });
+
+    listen<ImportProgress>("import-progress", (event) => {
+      importProgress = event.payload;
+    });
+
+    listen("library-synced", async () => {
+      const [nl, nh, np] = await Promise.all([
+        api.getLikedTracks(),
+        api.getHistory(),
+        api.getPlaylists(),
+      ]);
+      likedTracks = nl;
+      history = nh;
+      playlists = np;
+      if (view.type === "playlist" && view.isLocal) {
+        activePlaylistTracks = await api.getPlaylistTracks(view.id);
+      }
+    });
+
     listen<any>("remote-command", (event) => {
       const cmd = event.payload;
       if (!cmd) return;
-      if (cmd.type === "toggle") togglePlay();
-      else if (cmd.type === "next") playNext();
-      else if (cmd.type === "prev") playPrev();
-      else if (cmd.type === "volume" && typeof cmd.value === "number") {
+      if (cmd.type === "toggle") {
+        if (audioEl && currentTrack) {
+          if (audioEl.paused) audioEl.play().catch(() => {});
+          else audioEl.pause();
+        }
+      } else if (cmd.type === "play") {
+        if (audioEl && currentTrack) audioEl.play().catch(() => {});
+      } else if (cmd.type === "pause") {
+        if (audioEl) audioEl.pause();
+      } else if (cmd.type === "stop") {
+        stopLocalPlayback();
+      } else if (cmd.type === "next") {
+        if (queue.length > 0) {
+          let nextIdx = queueIndex + 1;
+          if (nextIdx >= queue.length) nextIdx = 0;
+          playTrack(queue[nextIdx], queue, nextIdx, true);
+        }
+      } else if (cmd.type === "prev") {
+        if (queue.length > 0) {
+          const prevIdx = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
+          playTrack(queue[prevIdx], queue, prevIdx, true);
+        }
+      } else if (cmd.type === "seek" && typeof cmd.value === "number") {
+        if (audioEl && currentTrack) {
+          audioEl.currentTime = cmd.value;
+          currentTime = cmd.value;
+          lastGoodTime = cmd.value;
+          syncState();
+        }
+      } else if (cmd.type === "volume" && typeof cmd.value === "number") {
         volume = Math.max(0, Math.min(1, cmd.value));
-        audioEl.volume = volume;
+        muted = false;
+        if (audioEl) audioEl.volume = volume;
         syncState();
+      } else if (cmd.type === "handoff" && cmd.track) {
+        const qList: Track[] = Array.isArray(cmd.queue) && cmd.queue.length > 0 ? cmd.queue : [cmd.track];
+        const idx = typeof cmd.queueIndex === "number" && cmd.queueIndex < qList.length ? cmd.queueIndex : 0;
+        const pos = typeof cmd.positionSec === "number" ? cmd.positionSec : 0;
+        if (typeof cmd.volume === "number") {
+          volume = Math.max(0, Math.min(1, cmd.volume));
+        }
+        playTrack(cmd.track, qList, idx, false, pos, cmd.isPlaying !== false);
       }
     });
 
@@ -962,7 +1323,14 @@
 
 <audio
   bind:this={audioEl}
-  crossorigin="anonymous"
+  preload="auto"
+  crossorigin={settings.eqEnabled ? "anonymous" : undefined}
+  onloadedmetadata={() => {
+    if (pendingSeekSec > 0 && Number.isFinite(audioEl.duration) && pendingSeekSec < audioEl.duration) {
+      audioEl.currentTime = pendingSeekSec;
+    }
+    pendingSeekSec = 0;
+  }}
   onplay={() => {
     isPlaying = true;
     isBuffering = false;
@@ -974,14 +1342,17 @@
   }}
   onwaiting={() => (isBuffering = true)}
   oncanplay={() => (isBuffering = false)}
-  onerror={() => {
-    isBuffering = false;
-    showToast("Ses akışı yüklenemedi");
-  }}
+  onerror={handleAudioError}
   ontimeupdate={() => {
     currentTime = audioEl.currentTime || 0;
+    if (currentTime > 0.5) lastGoodTime = currentTime;
     if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       duration = audioEl.duration;
+    }
+    const now = Date.now();
+    if (isPlaying && now - lastStateSyncAt > 3000) {
+      lastStateSyncAt = now;
+      syncState();
     }
   }}
   onended={playNext}
@@ -1017,8 +1388,17 @@
         {/if}
       </div>
       <div class="mh-right">
+        <button
+          class="connect-chip-sm"
+          class:online={connectedPeers.length > 0}
+          onclick={openConnectModal}
+          title="Cihazlar"
+        >
+          {#if connectedPeers.length > 0}<span class="live-dot"></span>{/if}
+          <Laptop size={17} />
+        </button>
         {#if view.type === "library"}
-          <button class="icon-btn" onclick={() => (showImportModal = true)} title="Yeni Liste / İçe Aktar">
+          <button class="icon-btn" onclick={() => openImportModal("playlist")} title="İçe Aktar / Yeni Liste">
             <Plus size={20} />
           </button>
         {/if}
@@ -1075,9 +1455,16 @@
             <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion}`}
           </button>
         {/if}
-        <button class="icon-btn" onclick={openDeviceModal} title="Mobil Kumanda (QR)">
-          <Smartphone size={18} />
-        </button>
+        {#if connectedPeers.length > 0}
+          <button class="connect-pill" onclick={openConnectModal} title="Bağlı Cihazlar">
+            <span class="live-dot"></span>
+            <span class="truncate">{connectedPeers[0].name}</span>
+          </button>
+        {:else}
+          <button class="icon-btn" onclick={openConnectModal} title="Cihazlar">
+            <Smartphone size={18} />
+          </button>
+        {/if}
         <button class="icon-btn" class:active={view.type === "settings"} onclick={() => navigate({ type: "settings" })} title="Ayarlar">
           <Settings size={18} />
         </button>
@@ -1123,9 +1510,19 @@
 
         <div class="sidebar-divider"></div>
 
+        <button
+          class="sidebar-import-btn"
+          class:collapsed={sidebarCollapsed}
+          onclick={() => openImportModal("playlist")}
+          title="Linkten Çalma Listesi İçe Aktar"
+        >
+          <Link2 size={15} />
+          {#if !sidebarCollapsed}<span>İçe Aktar</span>{/if}
+        </button>
+
         <div class="lib-header">
           {#if !sidebarCollapsed}<span>Çalma Listeleri</span>{/if}
-          <button class="icon-btn small" onclick={() => (showImportModal = true)} title="Yeni Liste / YouTube & Spotify İçe Aktar">
+          <button class="icon-btn small" onclick={() => openImportModal("new")} title="Yeni Çalma Listesi">
             <Plus size={16} />
           </button>
         </div>
@@ -1243,7 +1640,11 @@
                         onclick={() => playTrack(track, moodTracks, i)}
                         oncontextmenu={(e) => openContextMenu(e, track)}
                       >
-                        <span class="idx">{i + 1}</span>
+                        {#if currentTrack?.id === track.id}
+                          <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                        {:else}
+                          <span class="idx">{i + 1}</span>
+                        {/if}
                         <div class="track-main">
                           <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                           <div class="track-text">
@@ -1406,8 +1807,17 @@
           {/if}
         </div>
       {:else if view.type === "library"}
-        <!-- CLEAN MOBILE LIBRARY HUB (All playlists, liked & downloads inside Library!) -->
+        <!-- CLEAN MOBILE LIBRARY HUB (All playlists, liked, downloads & visible import CTA!) -->
         <div class="page ambient-top">
+          <button class="mobile-import-card" onclick={() => openImportModal("playlist")}>
+            <div class="mic-icon"><Link2 size={18} /></div>
+            <div class="mic-text">
+              <div class="mic-title">Çalma Listesi İçe Aktar</div>
+              <div class="mic-sub">Spotify veya YouTube linkiyle aktar</div>
+            </div>
+            <ChevronRight size={18} />
+          </button>
+
           <div class="mood-bar" style="margin-bottom:16px">
             <button class="mood-chip" class:active={libraryFilter === "all"} onclick={() => (libraryFilter = "all")}>Tümü</button>
             <button class="mood-chip" class:active={libraryFilter === "playlists"} onclick={() => (libraryFilter = "playlists")}>
@@ -1455,18 +1865,18 @@
                 </div>
               </button>
             {/each}
-            <button class="lib-row-item add-lib-row" onclick={() => (showImportModal = true)}>
+            <button class="lib-row-item add-lib-row" onclick={() => openImportModal("new")}>
               <div class="lib-row-thumb add-thumb"><Plus size={22} /></div>
               <div class="lib-row-meta">
-                <div class="lib-row-title">Yeni liste oluştur veya içe aktar</div>
-                <div class="lib-row-sub">YouTube veya Spotify çalma listesi linkiyle aktar</div>
+                <div class="lib-row-title">Yeni çalma listesi oluştur</div>
+                <div class="lib-row-sub">Kendi listeni sıfırdan başlat</div>
               </div>
             </button>
           {/if}
         </div>
       {:else if view.type === "artist"}
         <!-- SPOTIFY-STYLE ARTIST PROFILE -->
-        <div class="page ambient-top">
+        <div class="page ambient-top" style="--page-tint: {pageTint || 'var(--accent-dim)'}">
           {#if artistLoading}
             <div class="muted-state">Sanatçı profili yükleniyor...</div>
           {:else if artistProfile}
@@ -1517,7 +1927,11 @@
                       onclick={() => playTrack(track, artistProfile!.topTracks, i)}
                       oncontextmenu={(e) => openContextMenu(e, track)}
                     >
-                      <span class="idx">{i + 1}</span>
+                      {#if currentTrack?.id === track.id}
+                        <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                      {:else}
+                        <span class="idx">{i + 1}</span>
+                      {/if}
                       <div class="track-main">
                         <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                         <div class="track-text">
@@ -1641,7 +2055,11 @@
                   onclick={() => playTrack(track, chartTracks, i)}
                   oncontextmenu={(e) => openContextMenu(e, track)}
                 >
-                  <span class="idx">{i + 1}</span>
+                  {#if currentTrack?.id === track.id}
+                    <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                  {:else}
+                    <span class="idx">{i + 1}</span>
+                  {/if}
                   <div class="track-main">
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
@@ -1711,7 +2129,11 @@
                   onclick={() => playTrack(track, recommendedTracks, i)}
                   oncontextmenu={(e) => openContextMenu(e, track)}
                 >
-                  <span class="idx">{i + 1}</span>
+                  {#if currentTrack?.id === track.id}
+                    <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                  {:else}
+                    <span class="idx">{i + 1}</span>
+                  {/if}
                   <div class="track-main">
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
@@ -1936,7 +2358,11 @@
                       onclick={() => playTrack(track, searchRes.tracks, i)}
                       oncontextmenu={(e) => openContextMenu(e, track)}
                     >
-                      <span class="idx">{i + 1}</span>
+                      {#if currentTrack?.id === track.id}
+                        <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                      {:else}
+                        <span class="idx">{i + 1}</span>
+                      {/if}
                       <div class="track-main">
                         <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                         <div class="track-text">
@@ -2012,7 +2438,11 @@
                 onclick={() => playTrack(track, likedTracks, i)}
                 oncontextmenu={(e) => openContextMenu(e, track)}
               >
-                <span class="idx">{i + 1}</span>
+                {#if currentTrack?.id === track.id}
+                  <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                {:else}
+                  <span class="idx">{i + 1}</span>
+                {/if}
                 <div class="track-main">
                   <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                   <div class="track-text">
@@ -2069,7 +2499,11 @@
                   onclick={() => playTrack(dl.track, downloads.map((d) => d.track), i)}
                   oncontextmenu={(e) => openContextMenu(e, dl.track)}
                 >
-                  <span class="idx">{i + 1}</span>
+                  {#if currentTrack?.id === dl.track.id}
+                    <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                  {:else}
+                    <span class="idx">{i + 1}</span>
+                  {/if}
                   <div class="track-main">
                     <img src={dl.track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
@@ -2092,7 +2526,7 @@
           {/if}
         </div>
       {:else if view.type === "playlist"}
-        <div class="page ambient-top">
+        <div class="page ambient-top" style="--page-tint: {pageTint || 'var(--accent-dim)'}">
           <div class="hero">
             {#if view.thumbnail}
               <img src={view.thumbnail} alt="" class="hero-art" />
@@ -2160,7 +2594,11 @@
                   onclick={() => playTrack(track, activePlaylistTracks, i)}
                   oncontextmenu={(e) => openContextMenu(e, track)}
                 >
-                  <span class="idx">{i + 1}</span>
+                  {#if currentTrack?.id === track.id}
+                    <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                  {:else}
+                    <span class="idx">{i + 1}</span>
+                  {/if}
                   <div class="track-main">
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
@@ -2298,10 +2736,27 @@
           </div>
 
           <div class="setting-card">
+            <h3>Cihaz</h3>
+            <div class="setting-row">
+              <div>
+                <div class="s-label">Cihaz Adı</div>
+                <div class="s-sub">Diğer cihazlarda görünecek ad</div>
+              </div>
+              <input
+                type="text"
+                class="device-name-input"
+                placeholder={connectStatus?.selfName || "Cihazım"}
+                value={settings.deviceName ?? ""}
+                onchange={(e) => saveSettingsNow({ ...settings, deviceName: (e.target as HTMLInputElement).value.trim() })}
+              />
+            </div>
+          </div>
+
+          <div class="setting-card">
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v3.7.0</div>
+                <div class="s-label">Chester Music v4.0.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
@@ -2411,51 +2866,64 @@
     {/if}
   </div>
 
-  <!-- BOTTOM PLAYER BAR -->
+  <!-- BOTTOM PLAYER BAR (Desktop & Floating Mobile Mini-Player) -->
   <footer
     class="player-bar"
+    class:remote-active={controllingRemote}
     onclick={() => {
-      if (isMobile && currentTrack) {
+      if (isMobile && displayTrack) {
         nowPlayingExpanded = true;
         npTab = "cover";
-        loadLyrics(currentTrack);
+        loadLyrics(displayTrack);
       }
     }}
   >
-    {#if isMobile && currentTrack && duration > 0}
-      <div class="mini-progress" style="width: {Math.min(100, (currentTime / duration) * 100)}%"></div>
+    {#if isMobile && displayTrack && displayDuration > 0}
+      <div class="mini-progress" style="width: {seekPct}%"></div>
     {/if}
     <div class="pb-left">
-      {#if currentTrack}
+      {#if displayTrack}
         <button
           class="pb-art-btn"
           onclick={(e) => {
             e.stopPropagation();
             nowPlayingExpanded = !nowPlayingExpanded;
-            if (nowPlayingExpanded && currentTrack) loadLyrics(currentTrack);
+            if (nowPlayingExpanded && displayTrack) loadLyrics(displayTrack);
           }}
-          title="Tam Ekran Şimdi Çalıyor"
+          title="Şimdi Çalıyor"
         >
-          <img src={currentTrack.thumbnail} alt="" class="pb-art" />
+          <img src={displayTrack.thumbnail} alt="" class="pb-art" />
         </button>
         <div class="pb-info">
-          <div class="truncate pb-title">{currentTrack.title}</div>
-          <button
-            class="truncate pb-artist artist-link"
-            onclick={(e) => {
-              e.stopPropagation();
-              openArtistFromTrack(currentTrack!);
-            }}
-          >
-            {currentTrack.artist}
-          </button>
+          <div class="truncate pb-title">{displayTrack.title}</div>
+          {#if controllingRemote && activeRemotePeer}
+            <button
+              class="truncate pb-remote-sub"
+              onclick={(e) => {
+                e.stopPropagation();
+                openConnectModal();
+              }}
+            >
+              ● {activeRemotePeer.name} üzerinde çalıyor
+            </button>
+          {:else}
+            <button
+              class="truncate pb-artist artist-link"
+              onclick={(e) => {
+                e.stopPropagation();
+                openArtistFromTrack(displayTrack!);
+              }}
+            >
+              {displayTrack.artist}
+            </button>
+          {/if}
         </div>
         {#if !isMobile}
-          <button class="mini-act" class:liked={likedSet.has(currentTrack.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(currentTrack!); }}>
-            <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
+          <button class="mini-act" class:liked={likedSet.has(displayTrack.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(displayTrack!); }}>
+            <Heart size={16} fill={likedSet.has(displayTrack.id) ? "currentColor" : "none"} />
           </button>
-          <button class="mini-act" class:done={downloadedSet.has(currentTrack.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(currentTrack!); }} title="İndir">
-            {#if downloadedSet.has(currentTrack.id)}<Check size={16} />{:else}<Download size={16} />{/if}
+          <button class="mini-act" class:done={downloadedSet.has(displayTrack.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(displayTrack!); }} title="İndir">
+            {#if downloadedSet.has(displayTrack.id)}<Check size={16} />{:else}<Download size={16} />{/if}
           </button>
         {/if}
       {:else}
@@ -2468,12 +2936,18 @@
         {#if !isMobile}
           <button class="ctrl-btn" class:active={shuffle} onclick={() => (shuffle = !shuffle)} title="Karıştır"><Shuffle size={16} /></button>
         {/if}
-        <button class="ctrl-btn" onclick={playPrev} title="Önceki"><SkipBack size={18} fill="currentColor" /></button>
+        {#if isMobile && displayTrack}
+          <button class="ctrl-btn" class:active={likedSet.has(displayTrack.id)} onclick={() => toggleLikeTrack(displayTrack!)} title="Beğen">
+            <Heart size={18} fill={likedSet.has(displayTrack.id) ? "currentColor" : "none"} />
+          </button>
+        {:else}
+          <button class="ctrl-btn" onclick={playPrev} title="Önceki"><SkipBack size={18} fill="currentColor" /></button>
+        {/if}
         <button class="play-circle" onclick={togglePlay} title="Oynat / Duraklat">
-          {#if isPlaying}<Pause size={18} fill="currentColor" />{:else}<Play size={18} fill="currentColor" />{/if}
+          {#if displayPlaying}<Pause size={18} fill="currentColor" />{:else}<Play size={18} fill="currentColor" />{/if}
         </button>
-        <button class="ctrl-btn" onclick={playNext} title="Sonraki"><SkipForward size={18} fill="currentColor" /></button>
         {#if !isMobile}
+          <button class="ctrl-btn" onclick={playNext} title="Sonraki"><SkipForward size={18} fill="currentColor" /></button>
           <button class="ctrl-btn" class:active={repeat !== "off"} onclick={() => (repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off")} title="Tekrarla">
             {#if repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
           </button>
@@ -2481,34 +2955,28 @@
       </div>
 
       <div class="progress-row">
-        <span class="time">{formatTime(currentTime)}</span>
+        <span class="time">{formatTime(displayTime)}</span>
         <input
           type="range"
-          class="seek-bar"
+          class="cm-range seek-bar"
+          style="--pct: {seekPct}%"
           min="0"
-          max={duration || 1}
+          max={displayDuration || 1}
           step="0.5"
-          value={currentTime}
-          oninput={(e) => {
-            const v = parseFloat((e.target as HTMLInputElement).value);
-            audioEl.currentTime = v;
-            currentTime = v;
-          }}
+          value={displayTime}
+          oninput={(e) => seekTo(parseFloat((e.target as HTMLInputElement).value))}
         />
-        <span class="time">{formatTime(duration)}</span>
+        <span class="time">{formatTime(displayDuration)}</span>
       </div>
     </div>
 
     <div class="pb-right" onclick={(e) => e.stopPropagation()}>
-      <button class="ctrl-btn" class:active={settings.eqEnabled} onclick={() => navigate({ type: "settings" })} title="Ekolayzer">
-        <Sliders size={16} />
-      </button>
       <button
         class="ctrl-btn"
         class:active={rightPanel === "lyrics"}
         onclick={() => {
           rightPanel = rightPanel === "lyrics" ? "none" : "lyrics";
-          if (rightPanel === "lyrics" && currentTrack) loadLyrics(currentTrack);
+          if (rightPanel === "lyrics" && displayTrack) loadLyrics(displayTrack);
         }}
         title="Şarkı Sözleri"
       >
@@ -2518,28 +2986,34 @@
         <ListMusic size={17} />
         {#if queue.length > 0}<span class="q-badge">{queue.length}</span>{/if}
       </button>
-      <button class="ctrl-btn" onclick={() => { muted = !muted; audioEl.volume = muted ? 0 : volume; }}>
-        {#if muted || volume === 0}<VolumeX size={17} />{:else}<Volume2 size={17} />{/if}
+      <button
+        class="ctrl-btn"
+        class:active={connectedPeers.length > 0}
+        onclick={openConnectModal}
+        title="Cihazlar"
+      >
+        <Smartphone size={17} />
+        {#if connectedPeers.length > 0}<span class="conn-dot-mini"></span>{/if}
+      </button>
+      <button class="ctrl-btn" onclick={toggleMute}>
+        {#if displayVolume === 0}<VolumeX size={17} />{:else}<Volume2 size={17} />{/if}
       </button>
       <input
         type="range"
-        class="vol-bar"
+        class="cm-range always-thumb vol-bar"
+        style="--pct: {volPct}%"
         min="0"
         max="1"
         step="0.02"
-        value={muted ? 0 : volume}
-        oninput={(e) => {
-          volume = parseFloat((e.target as HTMLInputElement).value);
-          muted = false;
-          audioEl.volume = volume;
-        }}
+        value={displayVolume}
+        oninput={(e) => setVolumeLevel(parseFloat((e.target as HTMLInputElement).value))}
       />
-      {#if currentTrack}
+      {#if displayTrack}
         <button
           class="ctrl-btn"
           onclick={() => {
             nowPlayingExpanded = !nowPlayingExpanded;
-            if (nowPlayingExpanded && currentTrack) loadLyrics(currentTrack);
+            if (nowPlayingExpanded && displayTrack) loadLyrics(displayTrack);
           }}
           title="Genişlet"
         >
@@ -2565,14 +3039,14 @@
   {/if}
 </div>
 
-<!-- FULL-SCREEN NOW PLAYING (Desktop + Rich Mobile Touch Player!) -->
-{#if nowPlayingExpanded && currentTrack}
-  <div class="np-overlay" class:mobile-np={isMobile}>
+<!-- FULL-SCREEN NOW PLAYING (Artwork-Tinted Desktop + Rich Mobile Touch Player!) -->
+{#if nowPlayingExpanded && displayTrack}
+  <div class="np-overlay" class:mobile-np={isMobile} style="--np-tint: {npTint || 'var(--accent-dim)'}">
     <div class="np-topbar">
       {#if isMobile}
         <div class="np-tabs">
-          <button class:active={npTab === "cover"} onclick={() => (npTab = "cover")}>Şimdi Çalıyor</button>
-          <button class:active={npTab === "lyrics"} onclick={() => { npTab = "lyrics"; loadLyrics(currentTrack!); }}>Sözler</button>
+          <button class:active={npTab === "cover"} onclick={() => (npTab = "cover")}>Şarkı</button>
+          <button class:active={npTab === "lyrics"} onclick={() => { npTab = "lyrics"; loadLyrics(displayTrack!); }}>Sözler</button>
           <button class:active={npTab === "queue"} onclick={() => (npTab = "queue")}>Sıra ({queue.length})</button>
         </div>
       {:else}
@@ -2584,36 +3058,39 @@
     <div class="np-grid" class:mobile-np={isMobile}>
       {#if !isMobile || npTab === "cover"}
         <div class="np-left">
-          <img src={currentTrack.thumbnail} alt="" class="np-art" />
-          <h2 class="np-title">{currentTrack.title}</h2>
-          <button class="np-artist artist-link" onclick={() => openArtistFromTrack(currentTrack!)}>
-            {currentTrack.artist}
+          <img src={displayTrack.thumbnail} alt="" class="np-art" />
+          <h2 class="np-title">{displayTrack.title}</h2>
+          <button class="np-artist artist-link" onclick={() => openArtistFromTrack(displayTrack!)}>
+            {displayTrack.artist}
           </button>
+
+          {#if controllingRemote && activeRemotePeer}
+            <div class="np-remote-pill">
+              <span class="live-dot"></span> {activeRemotePeer.name} üzerinde çalıyor
+            </div>
+          {/if}
 
           {#if isMobile}
             <div class="np-mobile-controls">
               <div class="progress-row" style="display:flex;max-width:100%">
-                <span class="time">{formatTime(currentTime)}</span>
+                <span class="time">{formatTime(displayTime)}</span>
                 <input
                   type="range"
-                  class="seek-bar"
+                  class="cm-range always-thumb seek-bar"
+                  style="--pct: {seekPct}%"
                   min="0"
-                  max={duration || 1}
+                  max={displayDuration || 1}
                   step="0.5"
-                  value={currentTime}
-                  oninput={(e) => {
-                    const v = parseFloat((e.target as HTMLInputElement).value);
-                    audioEl.currentTime = v;
-                    currentTime = v;
-                  }}
+                  value={displayTime}
+                  oninput={(e) => seekTo(parseFloat((e.target as HTMLInputElement).value))}
                 />
-                <span class="time">{formatTime(duration)}</span>
+                <span class="time">{formatTime(displayDuration)}</span>
               </div>
               <div class="np-btns">
                 <button class="ctrl-btn" class:active={shuffle} onclick={() => (shuffle = !shuffle)}><Shuffle size={20} /></button>
                 <button class="ctrl-btn" onclick={playPrev}><SkipBack size={26} fill="currentColor" /></button>
                 <button class="play-circle big-play" onclick={togglePlay}>
-                  {#if isPlaying}<Pause size={26} fill="currentColor" />{:else}<Play size={26} fill="currentColor" />{/if}
+                  {#if displayPlaying}<Pause size={26} fill="currentColor" />{:else}<Play size={26} fill="currentColor" />{/if}
                 </button>
                 <button class="ctrl-btn" onclick={playNext}><SkipForward size={26} fill="currentColor" /></button>
                 <button class="ctrl-btn" class:active={repeat !== "off"} onclick={() => (repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off")}>
@@ -2621,12 +3098,16 @@
                 </button>
               </div>
               <div class="np-extra-acts">
-                <button class="ghost-btn" onclick={() => toggleLikeTrack(currentTrack!)}>
-                  <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
-                  {likedSet.has(currentTrack.id) ? "Beğenildi" : "Beğen"}
+                <button class="ghost-btn" class:active-pill={connectedPeers.length > 0} onclick={openConnectModal}>
+                  <Laptop size={16} />
+                  {activeRemotePeer ? activeRemotePeer.name : "Cihazlar"}
                 </button>
-                <button class="ghost-btn" onclick={() => handleDownloadTrack(currentTrack!)}>
-                  {#if downloadedSet.has(currentTrack.id)}<Check size={16} /> İndirildi{:else}<Download size={16} /> İndir{/if}
+                <button class="ghost-btn" onclick={() => toggleLikeTrack(displayTrack!)}>
+                  <Heart size={16} fill={likedSet.has(displayTrack.id) ? "currentColor" : "none"} />
+                  {likedSet.has(displayTrack.id) ? "Beğenildi" : "Beğen"}
+                </button>
+                <button class="ghost-btn" onclick={() => handleDownloadTrack(displayTrack!)}>
+                  {#if downloadedSet.has(displayTrack.id)}<Check size={16} /> İndirildi{:else}<Download size={16} /> İndir{/if}
                 </button>
               </div>
             </div>
@@ -2641,7 +3122,7 @@
           {:else if parsedSyncedLyrics.length > 0}
             <div class="synced-list large">
               {#each parsedSyncedLyrics as line, idx}
-                <button class="lyric-line" class:active={idx === activeLyricIdx} class:past={idx < activeLyricIdx} onclick={() => (audioEl.currentTime = line.time)}>
+                <button class="lyric-line" class:active={idx === activeLyricIdx} class:past={idx < activeLyricIdx} onclick={() => seekTo(line.time)}>
                   {line.text}
                 </button>
               {/each}
@@ -2705,51 +3186,265 @@
   </div>
 {/if}
 
-<!-- IMPORT / CREATE PLAYLIST MODAL -->
+<!-- IMPORT / PROFILE / CREATE PLAYLIST MODAL (Clean & Zero Technical Jargon) -->
 {#if showImportModal}
-  <div class="modal-backdrop" onclick={() => (showImportModal = false)}>
-    <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div class="modal-backdrop" onclick={() => !importLoading && (showImportModal = false)}>
+    <div class="modal import-modal" onclick={(e) => e.stopPropagation()}>
       <div class="modal-head">
-        <h3>Çalma Listesi Ekle</h3>
-        <button class="icon-btn small" onclick={() => (showImportModal = false)}><X size={16} /></button>
+        <h3>Çalma Listesi</h3>
+        <button class="icon-btn small" onclick={() => !importLoading && (showImportModal = false)}><X size={16} /></button>
       </div>
-      <div class="modal-sec">
-        <div class="m-label">YouTube veya Spotify Linkinden İçe Aktar</div>
-        <div class="m-row">
-          <input type="text" placeholder="https://open.spotify.com/playlist/... veya youtube.com/playlist?list=..." bind:value={importUrl} />
-          <button class="accent-btn" disabled={importLoading} onclick={handleImportPlaylist}>
-            {importLoading ? "Aktarılıyor..." : "İçe Aktar"}
-          </button>
+
+      <div class="modal-tabs">
+        <button class:active={importTab === "playlist"} onclick={() => { importTab = "playlist"; importError = ""; }}>Linkten Aktar</button>
+        <button class:active={importTab === "profile"} onclick={() => { importTab = "profile"; importError = ""; }}>Profil</button>
+        <button class:active={importTab === "new"} onclick={() => { importTab = "new"; importError = ""; }}>Yeni Liste</button>
+      </div>
+
+      {#if importTab === "playlist"}
+        <div class="modal-sec">
+          <div class="m-label">Spotify veya YouTube çalma listesi linki</div>
+          <div class="m-row">
+            <input
+              type="text"
+              placeholder="https://open.spotify.com/playlist/... veya youtube.com/playlist?list=..."
+              bind:value={importUrl}
+              disabled={importLoading}
+              onkeydown={(e) => e.key === "Enter" && handleImportPlaylist()}
+            />
+            <button class="accent-btn" disabled={importLoading || !importUrl.trim()} onclick={handleImportPlaylist}>
+              {importLoading ? "Aktarılıyor..." : "İçe Aktar"}
+            </button>
+          </div>
+          {#if importProgress}
+            <div class="import-prog-box">
+              <div class="ip-text">{importProgress.stage}</div>
+              {#if importProgress.total > 0}
+                <div class="ip-track">
+                  <div class="ip-fill" style="width: {Math.min(100, (importProgress.current / importProgress.total) * 100)}%"></div>
+                </div>
+              {/if}
+            </div>
+          {/if}
+          {#if importError}<div class="err">{importError}</div>{/if}
         </div>
-        {#if importError}<div class="err">{importError}</div>{/if}
-      </div>
-      <div class="modal-sec">
-        <div class="m-label">Veya Yeni Boş Liste Oluştur</div>
-        <div class="m-row">
-          <input type="text" placeholder="Liste adı..." bind:value={newPlaylistName} />
-          <button class="ghost-btn" onclick={handleCreatePlaylist}>Oluştur</button>
+      {:else if importTab === "profile"}
+        <div class="modal-sec">
+          <div class="m-label">YouTube veya Spotify profil linki</div>
+          <div class="m-row">
+            <input
+              type="text"
+              placeholder="youtube.com/@kullanici veya open.spotify.com/user/..."
+              bind:value={profileUrl}
+              disabled={profileLoading || importLoading}
+              onkeydown={(e) => e.key === "Enter" && handlePreviewProfile()}
+            />
+            <button class="accent-btn" disabled={profileLoading || importLoading || !profileUrl.trim()} onclick={handlePreviewProfile}>
+              {profileLoading ? "Aranıyor..." : "Listeleri Bul"}
+            </button>
+          </div>
+          <div class="m-hint">Yalnızca herkese açık çalma listeleri listelenir.</div>
+          {#if importError}<div class="err">{importError}</div>{/if}
+
+          {#if profilePreview}
+            <div class="profile-preview-box">
+              <div class="pp-head">
+                <strong>{profilePreview.profileName}</strong>
+                <span>{profilePreview.playlists.length} liste</span>
+              </div>
+              <div class="pp-list">
+                {#each profilePreview.playlists as pl}
+                  <label class="pp-item">
+                    <input
+                      type="checkbox"
+                      checked={selectedProfileIds.has(pl.id)}
+                      onchange={(e) => {
+                        const next = new Set(selectedProfileIds);
+                        if ((e.target as HTMLInputElement).checked) next.add(pl.id);
+                        else next.delete(pl.id);
+                        selectedProfileIds = next;
+                      }}
+                    />
+                    {#if pl.thumbnail}
+                      <img src={pl.thumbnail} alt="" class="pp-thumb" />
+                    {:else}
+                      <div class="pp-thumb placeholder"><Music size={14} /></div>
+                    {/if}
+                    <div class="pp-meta">
+                      <div class="truncate pp-title">{pl.title}</div>
+                      {#if pl.subtitle}<div class="truncate pp-sub">{pl.subtitle}</div>{/if}
+                    </div>
+                  </label>
+                {/each}
+              </div>
+              {#if importProgress}
+                <div class="import-prog-box">
+                  <div class="ip-text">{importProgress.stage}</div>
+                </div>
+              {/if}
+              <button
+                class="accent-btn full-w"
+                disabled={importLoading || selectedProfileIds.size === 0}
+                onclick={handleImportSelectedProfilePlaylists}
+              >
+                {importLoading ? "Aktarılıyor..." : `Seçilenleri İçe Aktar (${selectedProfileIds.size})`}
+              </button>
+            </div>
+          {/if}
         </div>
-      </div>
+      {:else}
+        <div class="modal-sec">
+          <div class="m-label">Yeni çalma listesi adı</div>
+          <div class="m-row">
+            <input
+              type="text"
+              placeholder="Liste adı..."
+              bind:value={newPlaylistName}
+              onkeydown={(e) => e.key === "Enter" && handleCreatePlaylist()}
+            />
+            <button class="accent-btn" disabled={!newPlaylistName.trim()} onclick={handleCreatePlaylist}>Oluştur</button>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
 
-<!-- DEVICE LINK QR MODAL (Desktop only) -->
-{#if showDeviceModal && !isMobile}
-  <div class="modal-backdrop" onclick={() => (showDeviceModal = false)}>
-    <div class="modal qr-modal" onclick={(e) => e.stopPropagation()}>
+<!-- CHESTER CONNECT MODAL (Desktop & Mobile — Fully Abstracted, Zero Firewall/Port Jargon) -->
+{#if showConnectModal}
+  <div class="modal-backdrop" onclick={() => (showConnectModal = false)}>
+    <div class="modal connect-modal" onclick={(e) => e.stopPropagation()}>
       <div class="modal-head">
-        <h3>Mobil Kumanda</h3>
-        <button class="icon-btn small" onclick={() => (showDeviceModal = false)}><X size={16} /></button>
+        <h3>Cihazlar</h3>
+        <div class="mh-acts">
+          <button class="icon-btn small" onclick={refreshConnectStatus} title="Yenile"><RefreshCw size={15} /></button>
+          <button class="icon-btn small" onclick={() => (showConnectModal = false)}><X size={16} /></button>
+        </div>
       </div>
-      {#if deviceInfo}
-        <p class="qr-desc">Telefonundan kamerayla QR kodu okut — aynı Wi-Fi üzerinden PC'deki müziği kontrol et.</p>
-        <div class="qr-box">{@html deviceInfo.qrSvg}</div>
-        <div class="qr-url">{deviceInfo.url}</div>
-        <div class="qr-status">Bağlı cihaz: {deviceInfo.connectedClients}</div>
+
+      <!-- Current Device -->
+      <div class="conn-card" class:active-dev={isPlaying}>
+        <div class="conn-card-top">
+          <div class="conn-dev-icon">
+            {#if isMobile}<Smartphone size={18} />{:else}<Laptop size={18} />{/if}
+          </div>
+          <div class="conn-dev-meta">
+            <div class="conn-dev-name">{connectStatus?.selfName || "Bu Cihaz"}</div>
+            <div class="conn-dev-sub">
+              {#if isPlaying && currentTrack}
+                Çalıyor • {currentTrack.title}
+              {:else}
+                Bu cihaz
+              {/if}
+            </div>
+          </div>
+          {#if isPlaying}
+            <button class="conn-stop-btn" onclick={stopLocalPlayback}>Durdur</button>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Other Chester Devices on the Same Wi-Fi -->
+      <div class="conn-section-title">Diğer Cihazlar</div>
+
+      {#if connectedPeers.length === 0}
+        <div class="conn-empty">
+          <p>Aynı Wi-Fi ağındaki diğer Chester Music cihazları burada otomatik görünür.</p>
+          <p class="conn-empty-sub">Beğenilerin, listelerin ve çalan müziğin otomatik eşitlenir.</p>
+        </div>
       {:else}
-        <div class="muted-state">Hazırlanıyor...</div>
+        <div class="conn-list">
+          {#each connectedPeers as peer}
+            <div class="conn-card" class:active-dev={peer.isPlaying}>
+              <div class="conn-card-top">
+                <div class="conn-dev-icon">
+                  {#if peer.platform === "android" || peer.platform === "ios"}
+                    <Smartphone size={18} />
+                  {:else}
+                    <Laptop size={18} />
+                  {/if}
+                </div>
+                <div class="conn-dev-meta">
+                  <div class="conn-dev-name">
+                    <span class="live-dot"></span> {peer.name}
+                  </div>
+                  <div class="truncate conn-dev-sub">
+                    {#if peer.isPlaying && peer.currentTrack}
+                      Çalıyor • {peer.currentTrack.title}
+                    {:else}
+                      Bağlı ve eşitlendi
+                    {/if}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Remote Volume Slider -->
+              <div class="conn-vol-row">
+                <Volume2 size={14} />
+                <input
+                  type="range"
+                  class="cm-range always-thumb"
+                  style="flex:1; --pct: {Math.round(peer.volume * 100)}%"
+                  min="0"
+                  max="1"
+                  step="0.02"
+                  value={peer.volume}
+                  oninput={(e) =>
+                    api
+                      .sendPeerCommand(peer.id, {
+                        type: "volume",
+                        value: parseFloat((e.target as HTMLInputElement).value),
+                      })
+                      .catch(() => {})}
+                />
+              </div>
+
+              <div class="conn-actions">
+                {#if peer.isPlaying && peer.currentTrack}
+                  <button class="accent-btn small-act" onclick={() => pullPlaybackHere(peer)}>
+                    Bu Cihazda Çal
+                  </button>
+                  <button class="conn-stop-btn" onclick={() => stopRemoteDevice(peer)}>
+                    Durdur
+                  </button>
+                {:else if currentTrack}
+                  <button class="accent-btn small-act" onclick={() => handoffToPeer(peer)}>
+                    Burada Çal
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
       {/if}
+
+      <!-- Tucked-away Manual Connect / QR Fallback (Clean & Optional) -->
+      <div class="conn-footer">
+        <button class="conn-help-toggle" onclick={() => (showManualConnect = !showManualConnect)}>
+          {showManualConnect ? "Gizle" : "Cihaz görünmüyor mu?"}
+        </button>
+        {#if showManualConnect}
+          <div class="conn-manual-box">
+            <div class="m-row">
+              <input
+                type="text"
+                placeholder="Diğer cihazın adresi (ör. 192.168.1.15)"
+                bind:value={manualAddress}
+                onkeydown={(e) => e.key === "Enter" && handleManualConnect()}
+              />
+              <button class="ghost-btn" disabled={connectingManual || !manualAddress.trim()} onclick={handleManualConnect}>
+                Bağlan
+              </button>
+            </div>
+            {#if !isMobile && connectStatus?.qrSvg}
+              <div class="qr-mini-wrap">
+                <div class="qr-box">{@html connectStatus.qrSvg}</div>
+                <div class="m-hint">Veya telefon kamerasıyla okutarak tarayıcıdan yönet</div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -2823,7 +3518,7 @@
 
   .main-view { flex: 1; overflow-y: auto; min-width: 0; }
   .page { padding: 24px 28px 44px; max-width: 1360px; min-height: 100%; }
-  .ambient-top { background: radial-gradient(ellipse 80% 240px at 20% 0%, var(--accent-dim), transparent 72%); }
+  .ambient-top { background: radial-gradient(ellipse 85% 260px at 22% 0%, var(--page-tint, var(--accent-dim)), transparent 74%); }
   .home-header { display: flex; flex-direction: column; gap: 14px; margin-bottom: 22px; }
   .greeting, .page-title { font-size: 28px; font-weight: 800; letter-spacing: -0.025em; }
   .mood-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 8px; padding-bottom: 4px; }
@@ -2983,7 +3678,7 @@
 
   .np-overlay {
     position: fixed; inset: 52px 0 78px 0; z-index: 600;
-    background: radial-gradient(circle at 25% 25%, var(--accent-dim), var(--bg) 68%);
+    background: radial-gradient(circle at 28% 22%, var(--np-tint, var(--accent-dim)), var(--bg) 70%);
     display: flex; flex-direction: column; padding: 20px 32px 32px;
   }
   .np-topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
@@ -3037,7 +3732,6 @@
 
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); display: flex; align-items: center; justify-content: center; z-index: 1000; }
   .modal { width: 480px; max-width: 92vw; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
-  .qr-modal { width: 360px; text-align: center; }
   .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
   .modal-sec { margin-bottom: 16px; }
   .m-label { font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px; }
@@ -3045,10 +3739,7 @@
   .m-row input { flex: 1; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; outline: none; min-width: 0; }
   .accent-btn { background: var(--accent); color: #0a0b0d; font-weight: 700; padding: 9px 16px; border-radius: 8px; white-space: nowrap; }
   .err { color: #f87171; font-size: 12px; margin-top: 6px; }
-  .qr-desc { font-size: 13px; color: var(--text-muted); margin-bottom: 14px; }
   .qr-box { background: #fff; padding: 12px; border-radius: 12px; display: inline-block; margin-bottom: 10px; }
-  .qr-url { font-size: 12px; color: var(--accent); font-family: monospace; margin-bottom: 4px; }
-  .qr-status { font-size: 12px; color: var(--text-muted); }
   .muted-state { color: var(--text-muted); padding: 24px 0; font-size: 14px; }
   .toast { position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); background: var(--surface-2); border: 1px solid var(--accent); color: var(--text); padding: 9px 18px; border-radius: 99px; font-size: 13px; z-index: 1200; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); white-space: nowrap; }
 
@@ -3115,13 +3806,149 @@
   .mobile-app .track-head, .mobile-app .track-row { grid-template-columns: 26px 1fr 110px; gap: 8px; padding: 8px 6px; }
   .mobile-app .track-head span:nth-child(3), .mobile-app .row-album { display: none; }
   .mobile-app .player-bar {
-    position: relative; height: auto; padding: 9px 12px; grid-template-columns: 1fr auto; gap: 8px;
-    border-radius: 12px 12px 0 0;
+    position: relative; height: auto; padding: 10px 12px; grid-template-columns: 1fr auto; gap: 10px;
+    margin: 0 10px 8px; border-radius: 14px; border: 1px solid var(--border-strong);
+    background: var(--surface-2); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48); overflow: hidden;
   }
   .mobile-app .pb-right, .mobile-app .progress-row { display: none; }
   .mobile-app .pb-center { align-items: flex-end; }
+  .mobile-app .pb-art { width: 44px; height: 44px; border-radius: 8px; }
   .np-overlay.mobile-np { inset: 0; padding: calc(14px + env(safe-area-inset-top, 0px)) 18px calc(20px + env(safe-area-inset-bottom, 0px)); }
   .np-overlay.mobile-np .np-grid { grid-template-columns: 1fr; gap: 16px; }
-  .np-overlay.mobile-np .np-art { width: 240px; height: 240px; }
-  .toast.mobile-toast { bottom: 142px; }
+  .np-overlay.mobile-np .np-art { width: 248px; height: 248px; }
+  .toast.mobile-toast { bottom: 148px; }
+
+  /* v4.0.0 Consistent Refined Elements: Connect, Visible Import, Device Name */
+  .live-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+    display: inline-block; flex-shrink: 0;
+  }
+  .conn-dot-mini {
+    position: absolute; top: 1px; right: 1px; width: 6px; height: 6px;
+    border-radius: 50%; background: var(--accent);
+  }
+  .connect-pill {
+    display: inline-flex; align-items: center; gap: 7px; max-width: 150px;
+    padding: 5px 11px; border-radius: 99px; font-size: 12px; font-weight: 600;
+    background: var(--accent-dim); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+  .connect-chip-sm {
+    position: relative; width: 34px; height: 34px; border-radius: 99px;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--text-muted); background: var(--surface-2); border: 1px solid var(--border);
+  }
+  .connect-chip-sm.online { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-dim); }
+  .connect-chip-sm .live-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; }
+
+  .sidebar-import-btn {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; padding: 9px 12px; margin-bottom: 12px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--border-strong);
+    color: var(--accent); font-size: 13px; font-weight: 600; transition: background 0.14s, border-color 0.14s;
+  }
+  .sidebar-import-btn:hover { background: var(--accent-dim); border-color: var(--accent); }
+  .sidebar-import-btn.collapsed { padding: 9px 0; }
+
+  .mobile-import-card {
+    display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 14px;
+    margin-bottom: 16px; border-radius: 14px; text-align: left;
+    background: linear-gradient(120deg, var(--accent-dim), var(--surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    color: var(--text);
+  }
+  .mic-icon {
+    width: 40px; height: 40px; border-radius: 10px; flex-shrink: 0;
+    background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center;
+  }
+  .mic-text { flex: 1; min-width: 0; }
+  .mic-title { font-weight: 700; font-size: 14px; }
+  .mic-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+  .pb-remote-sub { font-size: 11.5px; color: var(--accent); font-weight: 600; text-align: left; }
+  .player-bar.remote-active { border-top-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .np-remote-pill {
+    display: inline-flex; align-items: center; gap: 7px; margin-top: 10px;
+    padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 600;
+    background: var(--accent-dim); color: var(--accent);
+  }
+  .ghost-btn.active-pill { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+
+  .device-name-input {
+    background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 8px;
+    padding: 7px 11px; font-size: 13px; outline: none; width: 185px;
+  }
+  .device-name-input:focus { border-color: var(--accent); }
+
+  .import-modal { width: 500px; }
+  .modal-tabs {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    background: var(--surface-2); padding: 4px; border-radius: 10px; margin-bottom: 16px;
+  }
+  .modal-tabs button {
+    padding: 8px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 500; color: var(--text-muted);
+  }
+  .modal-tabs button.active { background: var(--accent); color: #0a0b0d; font-weight: 700; }
+  .m-hint { font-size: 12px; color: var(--text-subtle); margin-top: 8px; }
+  .import-prog-box { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
+  .ip-text { font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px; }
+  .ip-track { height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+  .ip-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.2s ease; }
+
+  .profile-preview-box {
+    margin-top: 14px; padding: 12px; border-radius: 12px; background: var(--surface-2);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;
+  }
+  .pp-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+  .pp-head span { color: var(--text-muted); font-size: 12px; }
+  .pp-list { max-height: 210px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .pp-item {
+    display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03); cursor: pointer;
+  }
+  .pp-item input { accent-color: var(--accent); width: 15px; height: 15px; flex-shrink: 0; }
+  .pp-thumb { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface); }
+  .pp-thumb.placeholder { display: flex; align-items: center; justify-content: center; color: var(--text-subtle); }
+  .pp-meta { min-width: 0; flex: 1; }
+  .pp-title { font-size: 13px; font-weight: 600; }
+  .pp-sub { font-size: 11.5px; color: var(--text-muted); }
+  .full-w { width: 100%; text-align: center; }
+
+  .connect-modal { width: 430px; }
+  .mh-acts { display: flex; align-items: center; gap: 4px; }
+  .conn-section-title {
+    font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-subtle); margin: 14px 0 8px;
+  }
+  .conn-list { display: flex; flex-direction: column; gap: 10px; max-height: 280px; overflow-y: auto; }
+  .conn-card {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .conn-card.active-dev { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent-dim) 45%, var(--surface-2)); }
+  .conn-card-top { display: flex; align-items: center; gap: 11px; }
+  .conn-dev-icon {
+    width: 36px; height: 36px; border-radius: 10px; background: rgba(255, 255, 255, 0.06);
+    display: flex; align-items: center; justify-content: center; color: var(--accent); flex-shrink: 0;
+  }
+  .conn-dev-meta { flex: 1; min-width: 0; }
+  .conn-dev-name { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+  .conn-dev-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  .conn-vol-row { display: flex; align-items: center; gap: 10px; color: var(--text-muted); }
+  .conn-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .accent-btn.small-act { padding: 7px 13px; font-size: 12.5px; }
+  .conn-stop-btn {
+    padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    background: rgba(248, 113, 113, 0.14); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.3);
+  }
+  .conn-stop-btn:hover { background: rgba(248, 113, 113, 0.24); }
+  .conn-empty {
+    padding: 16px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
+    font-size: 13px; color: var(--text-muted); line-height: 1.5;
+  }
+  .conn-empty-sub { font-size: 12px; color: var(--text-subtle); margin-top: 4px; }
+  .conn-footer { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; text-align: center; }
+  .conn-help-toggle { font-size: 12px; color: var(--text-muted); padding: 4px 8px; }
+  .conn-help-toggle:hover { color: var(--accent); }
+  .conn-manual-box { margin-top: 10px; display: flex; flex-direction: column; gap: 12px; text-align: left; }
+  .qr-mini-wrap { text-align: center; padding-top: 4px; }
 </style>

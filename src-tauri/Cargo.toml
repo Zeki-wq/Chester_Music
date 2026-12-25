@@ -1,6 +1,6 @@
 [package]
 name = "chester-music"
-version = "3.7.0"
+version = "4.0.0"
 description = "Chester Music — Ultra-fast, lightweight YouTube Music client"
 authors = ["Zeki"]
 edition = "2021"
@@ -30,12 +30,14 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
+tokio-tungstenite = "0.24"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 discord-rich-presence = "0.2"
+gethostname = "0.5"
 
 [profile.release]
 panic = "abort"

@@ -432,9 +432,9 @@ impl InnerTube {
     fn find_continuation_token(val: &Value) -> Option<String> {
         match val {
             Value::Object(map) => {
-                if let Some(tok) = map
+                if let Some(tok) = val
                     .pointer("/continuationEndpoint/continuationCommand/token")
-                    .or_else(|| map.pointer("/nextContinuationData/continuation"))
+                    .or_else(|| val.pointer("/nextContinuationData/continuation"))
                     .and_then(|v| v.as_str())
                 {
                     if !tok.is_empty() {

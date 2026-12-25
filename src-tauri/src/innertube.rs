@@ -247,36 +247,45 @@ impl InnerTube {
             }
         }
 
-        // Try ANDROID_VR first (returns direct, unencrypted adaptiveFormats audio streams)
-        let clients = [
-            json!({
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.60.19",
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "androidSdkVersion": 32,
-                "hl": "tr",
-                "gl": "TR"
-            }),
-            json!({
-                "clientName": "IOS",
-                "clientVersion": "19.45.4",
-                "deviceModel": "iPhone16,2",
-                "hl": "tr",
-                "gl": "TR"
-            }),
-            json!({
-                "clientName": "ANDROID_MUSIC",
-                "clientVersion": "7.21.50",
-                "androidSdkVersion": 33,
-                "hl": "tr",
-                "gl": "TR"
-            }),
+        // Try ANDROID_VR first with exact matching User-Agent (returns direct, unencrypted audio streams)
+        let clients: [(Value, &str); 3] = [
+            (
+                json!({
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.60.19",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "hl": "tr",
+                    "gl": "TR"
+                }),
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            ),
+            (
+                json!({
+                    "clientName": "IOS",
+                    "clientVersion": "19.45.4",
+                    "deviceModel": "iPhone16,2",
+                    "hl": "tr",
+                    "gl": "TR"
+                }),
+                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+            ),
+            (
+                json!({
+                    "clientName": "ANDROID_MUSIC",
+                    "clientVersion": "7.21.50",
+                    "androidSdkVersion": 33,
+                    "hl": "tr",
+                    "gl": "TR"
+                }),
+                "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 13) gzip",
+            ),
         ];
 
         let mut last_err = String::from("Ses akışı bulunamadı");
 
-        for client_ctx in clients {
+        for (client_ctx, client_ua) in clients {
             let body = json!({
                 "videoId": video_id,
                 "contentCheckOk": true,
@@ -290,6 +299,7 @@ impl InnerTube {
                 .client
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
+                .header("User-Agent", client_ua)
                 .json(&body)
                 .send()
                 .await;
@@ -322,7 +332,7 @@ impl InnerTube {
                             .get("contentLength")
                             .and_then(|c| c.as_str())
                             .and_then(|s| s.parse::<u64>().ok());
-                        let clean_mime = mime.split(';').next().unwrap_or("audio/webm").to_string();
+                        let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").to_string();
                         Some((bitrate, url, clean_mime, content_len))
                     })
                     .collect();
@@ -348,11 +358,11 @@ impl InnerTube {
                             video_id: video_id.to_string(),
                             stream_url: stream_url.clone(),
                             mime_type: mime_type.clone(),
+                            user_agent: client_ua.to_string(),
                             bitrate: *bitrate,
                             content_length: *content_length,
                         };
                         let mut cache = self.stream_cache.write().await;
-                        // Keep cache bounded to 40 entries
                         if cache.len() > 40 {
                             cache.clear();
                         }

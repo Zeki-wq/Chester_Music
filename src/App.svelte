@@ -21,23 +21,27 @@
     Mic2,
     Smartphone,
     Settings,
-    ChevronLeft,
-    ChevronRight,
     PanelLeftClose,
     PanelLeftOpen,
     Minus,
     Square,
     X,
-    Link2,
     Trash2,
     Check,
     Music,
     Download,
+    MoreHorizontal,
+    Sliders,
+    Maximize2,
+    Minimize2,
+    RefreshCw,
+    HardDriveDownload,
   } from "lucide-svelte";
-  import { api, formatTime } from "./api";
+  import { api, formatBytes, formatTime, parseLrc } from "./api";
   import type {
     AppSettings,
     DeviceLinkInfo,
+    DownloadedTrack,
     HomeCard,
     HomeSection,
     LyricsResult,
@@ -46,19 +50,20 @@
     UpdateCheckResult,
   } from "./types";
 
-  // Navigation
   type View =
     | { type: "home" }
     | { type: "search" }
     | { type: "liked" }
+    | { type: "downloads" }
     | { type: "playlist"; id: string; name: string; thumbnail: string; isLocal: boolean }
     | { type: "settings" };
 
   let view = $state<View>({ type: "home" });
   let sidebarCollapsed = $state(false);
   let rightPanel = $state<"none" | "queue" | "lyrics">("none");
+  let nowPlayingExpanded = $state(false);
+  let activeMood = $state("Tümü");
 
-  // Data
   let serverPort = $state<number>(0);
   let settings = $state<AppSettings>({
     bgColor: "#0A0B0D",
@@ -70,14 +75,20 @@
     autoStart: false,
     autoUpdateCheck: true,
     volume: 0.8,
+    eqEnabled: false,
+    eqPreset: "flat",
+    eqBands: [0, 0, 0, 0, 0],
   });
 
   let homeSections = $state<HomeSection[]>([]);
   let homeLoading = $state(true);
   let history = $state<Track[]>([]);
   let likedTracks = $state<Track[]>([]);
+  let downloads = $state<DownloadedTrack[]>([]);
+  let downloadingIds = $state<Set<string>>(new Set());
   let playlists = $state<Playlist[]>([]);
 
+  let searchInputEl: HTMLInputElement | undefined;
   let searchQuery = $state("");
   let searchTracks = $state<Track[]>([]);
   let searchLoading = $state(false);
@@ -86,8 +97,21 @@
   let activePlaylistTracks = $state<Track[]>([]);
   let playlistLoading = $state(false);
 
-  // Player state
+  // Audio & Web Audio Equalizer
   let audioEl: HTMLAudioElement;
+  let audioCtx: AudioContext | null = null;
+  let eqFilters: BiquadFilterNode[] = [];
+  const EQ_FREQS = [60, 230, 910, 3600, 14000];
+  const EQ_LABELS = ["60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz"];
+  const EQ_PRESETS: Record<string, { label: string; bands: number[] }> = {
+    flat: { label: "Düz", bands: [0, 0, 0, 0, 0] },
+    bass: { label: "Bas Güçlü", bands: [6, 4, 0, 1, 2] },
+    vocal: { label: "Vokal", bands: [-2, 1, 4, 3, 1] },
+    rock: { label: "Rock", bands: [4, 2, -1, 3, 5] },
+    electronic: { label: "Elektronik", bands: [5, 3, 0, 2, 5] },
+    acoustic: { label: "Akustik", bands: [2, 1, 2, 3, 2] },
+  };
+
   let queue = $state<Track[]>([]);
   let queueIndex = $state(-1);
   let isPlaying = $state(false);
@@ -101,12 +125,24 @@
 
   let currentTrack = $derived(queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null);
   let likedSet = $derived(new Set(likedTracks.map((t) => t.id)));
+  let downloadedSet = $derived(new Set(downloads.map((d) => d.track.id)));
+  let totalDownloadBytes = $derived(downloads.reduce((acc, d) => acc + d.fileSize, 0));
 
   // Lyrics
   let lyrics = $state<LyricsResult | null>(null);
   let lyricsLoading = $state(false);
+  let parsedSyncedLyrics = $derived(lyrics?.synced ? parseLrc(lyrics.synced) : []);
+  let activeLyricIdx = $derived.by(() => {
+    if (parsedSyncedLyrics.length === 0) return -1;
+    let idx = -1;
+    for (let i = 0; i < parsedSyncedLyrics.length; i++) {
+      if (parsedSyncedLyrics[i].time <= currentTime + 0.25) idx = i;
+      else break;
+    }
+    return idx;
+  });
 
-  // Modals & context menu
+  // Modals & menus
   let showImportModal = $state(false);
   let importUrl = $state("");
   let importLoading = $state(false);
@@ -117,17 +153,28 @@
   let deviceInfo = $state<DeviceLinkInfo | null>(null);
 
   let updateInfo = $state<UpdateCheckResult | null>(null);
+  let checkingUpdate = $state(false);
+  let installingUpdate = $state(false);
+
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-
   let ctxMenu = $state<{ x: number; y: number; track: Track } | null>(null);
 
+  const MOODS = ["Tümü", "Pop", "Türkçe Rap", "Rock", "Chill", "Enerjik"];
   const THEME_PRESETS = [
     { name: "Obsidyen & Altın", bg: "#0A0B0D", accent: "#C9A227" },
     { name: "Saf Siyah & Zümrüt", bg: "#060807", accent: "#1DB954" },
     { name: "Gece Mavisi & Buz", bg: "#090D16", accent: "#38BDF8" },
     { name: "Koyu Bordo & Gül", bg: "#10090C", accent: "#F43F5E" },
   ];
+
+  function getGreeting(): string {
+    const h = new Date().getHours();
+    if (h < 6) return "İyi geceler";
+    if (h < 12) return "Günaydın";
+    if (h < 18) return "İyi günler";
+    return "İyi akşamlar";
+  }
 
   function showToast(msg: string) {
     toast = msg;
@@ -139,12 +186,40 @@
     const root = document.documentElement;
     root.style.setProperty("--bg", s.bgColor);
     root.style.setProperty("--accent", s.accentColor);
-    root.style.setProperty("--accent-dim", `${s.accentColor}29`);
+    root.style.setProperty("--accent-dim", `${s.accentColor}26`);
+  }
+
+  function initEqualizer() {
+    if (audioCtx || !audioEl) return;
+    try {
+      audioCtx = new AudioContext();
+      const source = audioCtx.createMediaElementSource(audioEl);
+      let prev: AudioNode = source;
+      eqFilters = EQ_FREQS.map((freq, idx) => {
+        const f = audioCtx!.createBiquadFilter();
+        f.type = idx === 0 ? "lowshelf" : idx === EQ_FREQS.length - 1 ? "highshelf" : "peaking";
+        f.frequency.value = freq;
+        f.Q.value = 1.0;
+        f.gain.value = settings.eqEnabled ? settings.eqBands[idx] ?? 0 : 0;
+        prev.connect(f);
+        prev = f;
+        return f;
+      });
+      prev.connect(audioCtx.destination);
+    } catch {}
+  }
+
+  function applyEqualizer(s: AppSettings) {
+    if (eqFilters.length === 0) return;
+    eqFilters.forEach((f, idx) => {
+      f.gain.value = s.eqEnabled ? s.eqBands[idx] ?? 0 : 0;
+    });
   }
 
   async function saveSettingsNow(next: AppSettings) {
     settings = next;
     applyTheme(next);
+    applyEqualizer(next);
     try {
       await api.saveSettings(next);
     } catch {}
@@ -152,7 +227,7 @@
 
   async function ensureServerPort(): Promise<number> {
     if (serverPort > 0) return serverPort;
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 25; i++) {
       try {
         serverPort = await api.getServerPort();
         return serverPort;
@@ -168,6 +243,11 @@
     if (!port) {
       showToast("Ses motoru hazırlanıyor...");
       return;
+    }
+
+    initEqualizer();
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
     }
 
     if (newQueue) {
@@ -193,23 +273,28 @@
     const url = `http://127.0.0.1:${port}/stream/${encodeURIComponent(active.id)}?quality=${encodeURIComponent(settings.audioQuality)}`;
     audioEl.src = url;
     audioEl.volume = muted ? 0 : volume;
-    audioEl.play().catch(() => {});
+    audioEl.play().catch(() => {
+      isBuffering = false;
+      showToast("Şarkı başlatılamadı, tekrar dene");
+    });
 
     api.recordHistory(active).then(async () => {
       history = await api.getHistory();
     });
 
-    if (rightPanel === "lyrics") {
+    if (rightPanel === "lyrics" || nowPlayingExpanded) {
       loadLyrics(active);
     }
 
-    // Auto-populate radio queue if playing a single track
     if (queue.length <= 1) {
-      api.getRadioQueue(active.id).then((radio) => {
-        if (radio.length > 0 && queue.length <= 1) {
-          queue = [...queue, ...radio.slice(0, 15)];
-        }
-      }).catch(() => {});
+      api
+        .getRadioQueue(active.id)
+        .then((radio) => {
+          if (radio.length > 0 && queue.length <= 1) {
+            queue = [...queue, ...radio.slice(0, 15)];
+          }
+        })
+        .catch(() => {});
     }
 
     updateMediaSession(active);
@@ -218,6 +303,9 @@
 
   function togglePlay() {
     if (!currentTrack) return;
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
     if (audioEl.paused) {
       audioEl.play().catch(() => {});
     } else {
@@ -254,6 +342,10 @@
   }
 
   function addToQueue(track: Track, next = false) {
+    if (queue.length === 0) {
+      playTrack(track, [track], 0);
+      return;
+    }
     if (next && queueIndex >= 0) {
       const copy = [...queue];
       copy.splice(queueIndex + 1, 0, track);
@@ -265,10 +357,49 @@
     }
   }
 
+  function removeFromQueue(idx: number) {
+    const copy = [...queue];
+    copy.splice(idx, 1);
+    queue = copy;
+    if (idx < queueIndex) queueIndex -= 1;
+    else if (idx === queueIndex && queue.length > 0) {
+      queueIndex = Math.min(queueIndex, queue.length - 1);
+    } else if (queue.length === 0) {
+      queueIndex = -1;
+    }
+  }
+
   async function toggleLikeTrack(track: Track) {
     const liked = await api.toggleLike(track);
     likedTracks = await api.getLikedTracks();
     showToast(liked ? "Beğenilenlere eklendi" : "Beğenilenlerden çıkarıldı");
+  }
+
+  async function handleDownloadTrack(track: Track) {
+    if (downloadedSet.has(track.id)) {
+      showToast("Bu şarkı zaten indirildi");
+      return;
+    }
+    if (downloadingIds.has(track.id)) return;
+    downloadingIds = new Set([...downloadingIds, track.id]);
+    showToast(`İndiriliyor: ${track.title}`);
+    try {
+      await api.downloadTrack(track);
+      downloads = await api.getDownloads();
+      showToast(`İndirildi: ${track.title}`);
+    } catch (e: any) {
+      showToast(`İndirme hatası: ${e}`);
+    } finally {
+      const next = new Set(downloadingIds);
+      next.delete(track.id);
+      downloadingIds = next;
+    }
+  }
+
+  async function handleDeleteDownload(videoId: string) {
+    await api.deleteDownload(videoId);
+    downloads = await api.getDownloads();
+    showToast("İndirilenlerden kaldırıldı");
   }
 
   async function loadLyrics(track: Track) {
@@ -331,7 +462,17 @@
       } finally {
         searchLoading = false;
       }
-    }, 280);
+    }, 260);
+  }
+
+  function selectMood(mood: string) {
+    activeMood = mood;
+    if (mood === "Tümü") {
+      view = { type: "home" };
+      return;
+    }
+    searchQuery = `${mood} müzik`;
+    onSearchInput();
   }
 
   async function openPlaylist(pl: { id: string; name: string; thumbnail: string; isLocal: boolean }) {
@@ -405,10 +546,44 @@
     }
   }
 
+  async function handleCheckUpdates(manual = false) {
+    checkingUpdate = true;
+    try {
+      const res = await api.checkUpdates();
+      updateInfo = res;
+      if (manual) {
+        showToast(res.hasUpdate ? `Yeni sürüm mevcut: v${res.latestVersion}` : "Chester Music güncel!");
+      }
+    } catch {
+      if (manual) showToast("Güncelleme kontrol edilemedi");
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo) return;
+    if (updateInfo.downloadUrl) {
+      installingUpdate = true;
+      showToast("Güncelleme indiriliyor...");
+      try {
+        await api.downloadAndInstallUpdate(updateInfo.downloadUrl);
+        showToast("Kurulum başlatıldı!");
+      } catch {
+        openUrl(updateInfo.releaseUrl);
+      } finally {
+        installingUpdate = false;
+      }
+    } else {
+      openUrl(updateInfo.releaseUrl);
+    }
+  }
+
   function openContextMenu(e: MouseEvent, track: Track) {
     e.preventDefault();
-    const x = Math.min(e.clientX, window.innerWidth - 220);
-    const y = Math.min(e.clientY, window.innerHeight - 240);
+    e.stopPropagation();
+    const x = Math.min(e.clientX, window.innerWidth - 230);
+    const y = Math.min(e.clientY, window.innerHeight - 280);
     ctxMenu = { x, y, track };
   }
 
@@ -421,6 +596,23 @@
 
   onMount(async () => {
     window.addEventListener("click", () => (ctxMenu = null));
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (e.ctrlKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputEl?.focus();
+        return;
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === "ArrowRight" && currentTrack) {
+        audioEl.currentTime = Math.min(duration, audioEl.currentTime + 5);
+      } else if (e.code === "ArrowLeft" && currentTrack) {
+        audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
+      }
+    });
 
     const loadedSettings = await api.getSettings();
     settings = loadedSettings;
@@ -429,28 +621,23 @@
 
     await ensureServerPort();
 
-    // Load local library immediately (zero network)
-    const [liked, hist, pls] = await Promise.all([
+    const [liked, hist, pls, dls] = await Promise.all([
       api.getLikedTracks(),
       api.getHistory(),
       api.getPlaylists(),
+      api.getDownloads(),
     ]);
     likedTracks = liked;
     history = hist;
     playlists = pls;
+    downloads = dls;
 
-    // Load Home sections in background
     api
       .getHome()
-      .then((sections) => {
-        homeSections = sections;
-      })
+      .then((sections) => (homeSections = sections))
       .catch(() => {})
-      .finally(() => {
-        homeLoading = false;
-      });
+      .finally(() => (homeLoading = false));
 
-    // Listen to mobile remote & tray commands
     listen<any>("remote-command", (event) => {
       const cmd = event.payload;
       if (!cmd) return;
@@ -464,20 +651,15 @@
       }
     });
 
-    // Optional update check
     if (loadedSettings.autoUpdateCheck) {
-      api
-        .checkUpdates()
-        .then((u) => {
-          if (u.hasUpdate) updateInfo = u;
-        })
-        .catch(() => {});
+      handleCheckUpdates(false);
     }
   });
 </script>
 
 <audio
   bind:this={audioEl}
+  crossorigin="anonymous"
   onplay={() => {
     isPlaying = true;
     isBuffering = false;
@@ -489,6 +671,10 @@
   }}
   onwaiting={() => (isBuffering = true)}
   oncanplay={() => (isBuffering = false)}
+  onerror={() => {
+    isBuffering = false;
+    showToast("Ses akışı yüklenemedi, sonraki deneniyor...");
+  }}
   ontimeupdate={() => {
     currentTime = audioEl.currentTime || 0;
     if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
@@ -505,16 +691,17 @@
       <button class="icon-btn" onclick={() => (sidebarCollapsed = !sidebarCollapsed)} title="Kenar Çubuğu">
         {#if sidebarCollapsed}<PanelLeftOpen size={18} />{:else}<PanelLeftClose size={18} />{/if}
       </button>
-      <button class="icon-btn" onclick={() => (view = { type: "home" })} title="Ana Sayfa" class:active={view.type === "home"}>
+      <button class="icon-btn" class:active={view.type === "home"} onclick={() => (view = { type: "home" })} title="Ana Sayfa">
         <Home size={18} />
       </button>
     </div>
 
     <div class="search-wrap">
-      <Search size={16} class="search-icon" />
+      <Search size={16} />
       <input
+        bind:this={searchInputEl}
         type="text"
-        placeholder="Ne dinlemek istiyorsun?"
+        placeholder="Şarkı, sanatçı veya albüm ara... (Ctrl+F)"
         bind:value={searchQuery}
         oninput={onSearchInput}
         onkeydown={(e) => e.key === "Enter" && onSearchInput()}
@@ -528,14 +715,14 @@
 
     <div class="topbar-right">
       {#if updateInfo?.hasUpdate}
-        <button class="update-pill" onclick={() => openUrl(updateInfo!.releaseUrl)}>
-          <Download size={13} /> v{updateInfo.latestVersion}
+        <button class="update-pill" onclick={handleInstallUpdate} disabled={installingUpdate}>
+          <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion} Güncelle`}
         </button>
       {/if}
       <button class="icon-btn" onclick={openDeviceModal} title="Mobil ile Eşleştir (QR)">
         <Smartphone size={18} />
       </button>
-      <button class="icon-btn" onclick={() => (view = { type: "settings" })} title="Ayarlar" class:active={view.type === "settings"}>
+      <button class="icon-btn" class:active={view.type === "settings"} onclick={() => (view = { type: "settings" })} title="Ayarlar">
         <Settings size={18} />
       </button>
       <div class="win-controls">
@@ -551,7 +738,7 @@
     <!-- LEFT SIDEBAR -->
     <aside class="sidebar" class:collapsed={sidebarCollapsed}>
       <div class="brand">
-        <div class="brand-dot"></div>
+        <img src="/logo.png" alt="Chester" class="brand-logo" />
         {#if !sidebarCollapsed}
           <span class="brand-name">Chester Music</span>
         {/if}
@@ -566,13 +753,17 @@
           <Heart size={18} />
           {#if !sidebarCollapsed}<span>Beğenilenler</span><span class="count">{likedTracks.length}</span>{/if}
         </button>
+        <button class="nav-item" class:active={view.type === "downloads"} onclick={() => (view = { type: "downloads" })}>
+          <HardDriveDownload size={18} />
+          {#if !sidebarCollapsed}<span>İndirilenler</span><span class="count">{downloads.length}</span>{/if}
+        </button>
       </nav>
 
       <div class="sidebar-divider"></div>
 
       <div class="lib-header">
         {#if !sidebarCollapsed}<span>Çalma Listeleri</span>{/if}
-        <button class="icon-btn small" onclick={() => (showImportModal = true)} title="Yeni Liste / İçe Aktar">
+        <button class="icon-btn small" onclick={() => (showImportModal = true)} title="Yeni Liste / YouTube & Spotify İçe Aktar">
           <Plus size={16} />
         </button>
       </div>
@@ -604,8 +795,15 @@
     <!-- MAIN CONTENT -->
     <main class="main-view">
       {#if view.type === "home"}
-        <div class="page">
-          <h1 class="greeting">Chester Music</h1>
+        <div class="page ambient-top">
+          <div class="home-header">
+            <h1 class="greeting">{getGreeting()}</h1>
+            <div class="mood-bar">
+              {#each MOODS as m}
+                <button class="mood-chip" class:active={activeMood === m} onclick={() => selectMood(m)}>{m}</button>
+              {/each}
+            </div>
+          </div>
 
           {#if history.length > 0}
             <div class="quick-grid">
@@ -618,7 +816,10 @@
                   oncontextmenu={(e) => openContextMenu(e, track)}
                 >
                   <img src={track.thumbnail} alt="" class="quick-img" loading="lazy" />
-                  <span class="truncate quick-title">{track.title}</span>
+                  <div class="quick-text">
+                    <div class="truncate quick-title">{track.title}</div>
+                    <div class="truncate quick-sub">{track.artist}</div>
+                  </div>
                   <div class="quick-play"><Play size={16} fill="currentColor" /></div>
                 </div>
               {/each}
@@ -663,8 +864,8 @@
           {/if}
         </div>
       {:else if view.type === "search"}
-        <div class="page">
-          <h1 class="page-title">Arama Sonuçları</h1>
+        <div class="page ambient-top">
+          <h1 class="page-title">Arama: {searchQuery}</h1>
           {#if searchLoading}
             <div class="muted-state">Aranıyor...</div>
           {:else if searchTracks.length === 0}
@@ -672,10 +873,7 @@
           {:else}
             <div class="track-table">
               <div class="track-head">
-                <span>#</span>
-                <span>BAŞLIK</span>
-                <span>ALBÜM</span>
-                <span class="right">SÜRE</span>
+                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
               </div>
               {#each searchTracks as track, i}
                 <div
@@ -697,8 +895,20 @@
                   <span class="truncate row-album">{track.album || "—"}</span>
                   <div class="row-actions">
                     <button
-                      class="like-mini"
+                      class="mini-act"
+                      class:done={downloadedSet.has(track.id)}
+                      title={downloadedSet.has(track.id) ? "İndirildi" : "İndir (Çevrimdışı)"}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDownloadTrack(track);
+                      }}
+                    >
+                      {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                    </button>
+                    <button
+                      class="mini-act"
                       class:liked={likedSet.has(track.id)}
+                      title="Beğen"
                       onclick={(e) => {
                         e.stopPropagation();
                         toggleLikeTrack(track);
@@ -707,6 +917,9 @@
                       <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                     </button>
                     <span class="row-dur">{formatTime(track.durationSec)}</span>
+                    <button class="mini-act" title="Diğer" onclick={(e) => openContextMenu(e, track)}>
+                      <MoreHorizontal size={16} />
+                    </button>
                   </div>
                 </div>
               {/each}
@@ -714,9 +927,9 @@
           {/if}
         </div>
       {:else if view.type === "liked"}
-        <div class="page">
+        <div class="page ambient-top">
           <div class="hero">
-            <div class="hero-art liked-hero"><Heart size={46} fill="currentColor" /></div>
+            <div class="hero-art liked-hero"><Heart size={48} fill="currentColor" /></div>
             <div class="hero-info">
               <span class="hero-tag">KİTAPLIK</span>
               <h1>Beğenilen Şarkılar</h1>
@@ -731,7 +944,7 @@
 
           <div class="track-table">
             <div class="track-head">
-              <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">SÜRE</span>
+              <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
             </div>
             {#each likedTracks as track, i}
               <div
@@ -753,7 +966,17 @@
                 <span class="truncate row-album">{track.album || "—"}</span>
                 <div class="row-actions">
                   <button
-                    class="like-mini liked"
+                    class="mini-act"
+                    class:done={downloadedSet.has(track.id)}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      handleDownloadTrack(track);
+                    }}
+                  >
+                    {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                  </button>
+                  <button
+                    class="mini-act liked"
                     onclick={(e) => {
                       e.stopPropagation();
                       toggleLikeTrack(track);
@@ -762,13 +985,90 @@
                     <Heart size={15} fill="currentColor" />
                   </button>
                   <span class="row-dur">{formatTime(track.durationSec)}</span>
+                  <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
+                    <MoreHorizontal size={16} />
+                  </button>
                 </div>
               </div>
             {/each}
           </div>
         </div>
+      {:else if view.type === "downloads"}
+        <div class="page ambient-top">
+          <div class="hero">
+            <div class="hero-art liked-hero"><HardDriveDownload size={46} /></div>
+            <div class="hero-info">
+              <span class="hero-tag">ÇEVRİMDIŞI KİTAPLIK</span>
+              <h1>İndirilenler</h1>
+              <p>{downloads.length} şarkı • {formatBytes(totalDownloadBytes)} • İnternetsiz çalar</p>
+              {#if downloads.length > 0}
+                <button
+                  class="primary-play"
+                  onclick={() =>
+                    playTrack(
+                      downloads[0].track,
+                      downloads.map((d) => d.track),
+                      0,
+                    )}
+                >
+                  <Play size={18} fill="currentColor" /> Tümünü Çal
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#if downloads.length === 0}
+            <div class="muted-state">
+              Henüz indirilen şarkı yok. Herhangi bir şarkının yanındaki indirme ikonuna tıklayarak çevrimdışı kaydedebilirsin.
+            </div>
+          {:else}
+            <div class="track-table">
+              <div class="track-head">
+                <span>#</span><span>BAŞLIK</span><span>BOYUT</span><span class="right">İŞLEMLER</span>
+              </div>
+              {#each downloads as dl, i}
+                <div
+                  class="track-row"
+                  class:playing={currentTrack?.id === dl.track.id}
+                  role="button"
+                  tabindex="0"
+                  onclick={() =>
+                    playTrack(
+                      dl.track,
+                      downloads.map((d) => d.track),
+                      i,
+                    )}
+                  oncontextmenu={(e) => openContextMenu(e, dl.track)}
+                >
+                  <span class="idx">{i + 1}</span>
+                  <div class="track-main">
+                    <img src={dl.track.thumbnail} alt="" class="row-art" loading="lazy" />
+                    <div class="track-text">
+                      <div class="truncate row-title">{dl.track.title}</div>
+                      <div class="truncate row-artist">{dl.track.artist}</div>
+                    </div>
+                  </div>
+                  <span class="row-album">{formatBytes(dl.fileSize)}</span>
+                  <div class="row-actions">
+                    <span class="row-dur">{formatTime(dl.track.durationSec)}</span>
+                    <button
+                      class="mini-act"
+                      title="İndirilenlerden Sil"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteDownload(dl.track.id);
+                      }}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {:else if view.type === "playlist"}
-        <div class="page">
+        <div class="page ambient-top">
           <div class="hero">
             {#if view.thumbnail}
               <img src={view.thumbnail} alt="" class="hero-art" />
@@ -800,7 +1100,7 @@
                       }
                     }}
                   >
-                    <Trash2 size={15} /> Sil
+                    <Trash2 size={15} /> Listeyi Sil
                   </button>
                 {/if}
               </div>
@@ -812,7 +1112,7 @@
           {:else}
             <div class="track-table">
               <div class="track-head">
-                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">SÜRE</span>
+                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
               </div>
               {#each activePlaylistTracks as track, i}
                 <div
@@ -834,7 +1134,17 @@
                   <span class="truncate row-album">{track.album || "—"}</span>
                   <div class="row-actions">
                     <button
-                      class="like-mini"
+                      class="mini-act"
+                      class:done={downloadedSet.has(track.id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDownloadTrack(track);
+                      }}
+                    >
+                      {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                    </button>
+                    <button
+                      class="mini-act"
                       class:liked={likedSet.has(track.id)}
                       onclick={(e) => {
                         e.stopPropagation();
@@ -844,6 +1154,9 @@
                       <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                     </button>
                     <span class="row-dur">{formatTime(track.durationSec)}</span>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
+                      <MoreHorizontal size={16} />
+                    </button>
                   </div>
                 </div>
               {/each}
@@ -851,11 +1164,12 @@
           {/if}
         </div>
       {:else if view.type === "settings"}
-        <div class="page settings-page">
+        <div class="page settings-page ambient-top">
           <h1 class="page-title">Ayarlar</h1>
 
+          <!-- Görünüm -->
           <div class="setting-card">
-            <h3>Görünüm</h3>
+            <h3>Görünüm ve Tema</h3>
             <div class="preset-row">
               {#each THEME_PRESETS as p}
                 <button
@@ -890,12 +1204,13 @@
             </div>
           </div>
 
+          <!-- Ses & İnternet -->
           <div class="setting-card">
-            <h3>Ses ve İnternet Tasarrufu</h3>
+            <h3>Ses Kalitesi ve İnternet Tasarrufu</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Ses Kalitesi</div>
-                <div class="s-sub">Düşük kalite daha az internet harcar</div>
+                <div class="s-label">Ses Akış Kalitesi</div>
+                <div class="s-sub">Veri Tasarrufu modu internet kullanımını ciddi oranda düşürür</div>
               </div>
               <div class="seg-group">
                 {#each [
@@ -927,12 +1242,97 @@
             </div>
           </div>
 
+          <!-- Ekolayzer -->
+          <div class="setting-card">
+            <div class="eq-head">
+              <h3>5 Bant Ekolayzer</h3>
+              <input
+                type="checkbox"
+                class="toggle"
+                checked={settings.eqEnabled}
+                onchange={(e) => {
+                  initEqualizer();
+                  saveSettingsNow({ ...settings, eqEnabled: (e.target as HTMLInputElement).checked });
+                }}
+              />
+            </div>
+            <div class="preset-row">
+              {#each Object.entries(EQ_PRESETS) as [key, preset]}
+                <button
+                  class="preset-chip"
+                  class:selected={settings.eqPreset === key}
+                  onclick={() => {
+                    initEqualizer();
+                    saveSettingsNow({
+                      ...settings,
+                      eqEnabled: true,
+                      eqPreset: key,
+                      eqBands: [...preset.bands],
+                    });
+                  }}
+                >
+                  {preset.label}
+                </button>
+              {/each}
+            </div>
+            <div class="eq-sliders">
+              {#each EQ_LABELS as label, idx}
+                <div class="eq-col">
+                  <span class="eq-db">{settings.eqBands[idx] > 0 ? `+${settings.eqBands[idx]}` : settings.eqBands[idx]} dB</span>
+                  <input
+                    type="range"
+                    min="-12"
+                    max="12"
+                    step="1"
+                    value={settings.eqBands[idx]}
+                    disabled={!settings.eqEnabled}
+                    oninput={(e) => {
+                      const v = parseFloat((e.target as HTMLInputElement).value);
+                      const nextBands = [...settings.eqBands];
+                      nextBands[idx] = v;
+                      saveSettingsNow({ ...settings, eqPreset: "custom", eqBands: nextBands });
+                    }}
+                  />
+                  <span class="eq-freq">{label}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <!-- Güncelleme Yöneticisi -->
+          <div class="setting-card">
+            <h3>Güncelleme Yöneticisi</h3>
+            <div class="setting-row">
+              <div>
+                <div class="s-label">Mevcut Sürüm: Chester Music v3.1.0</div>
+                <div class="s-sub">
+                  {#if updateInfo?.hasUpdate}
+                    Yeni sürüm hazır: v{updateInfo.latestVersion}
+                  {:else}
+                    En güncel sürümü kullanıyorsun
+                  {/if}
+                </div>
+              </div>
+              <div class="upd-btns">
+                <button class="ghost-btn" onclick={() => handleCheckUpdates(true)} disabled={checkingUpdate}>
+                  <RefreshCw size={14} /> {checkingUpdate ? "Kontrol ediliyor..." : "Denetle"}
+                </button>
+                {#if updateInfo?.hasUpdate}
+                  <button class="accent-btn" onclick={handleInstallUpdate} disabled={installingUpdate}>
+                    {installingUpdate ? "İndiriliyor..." : "İndir ve Kur"}
+                  </button>
+                {/if}
+              </div>
+            </div>
+          </div>
+
+          <!-- Discord & Sistem -->
           <div class="setting-card">
             <h3>Discord ve Sistem</h3>
             <div class="setting-row">
               <div>
                 <div class="s-label">Discord'da Etkinliği Göster</div>
-                <div class="s-sub">Giriş yapmadan doğrudan Discord'a bağlanır</div>
+                <div class="s-sub">Giriş yapmadan doğrudan yerel Discord'a bağlanır</div>
               </div>
               <input
                 type="checkbox"
@@ -954,52 +1354,60 @@
                   saveSettingsNow({ ...settings, minimizeToTray: (e.target as HTMLInputElement).checked })}
               />
             </div>
-            <div class="setting-row">
-              <div>
-                <div class="s-label">Güncellemeleri Otomatik Kontrol Et</div>
-                <div class="s-sub">Chester Music v3.0.0</div>
-              </div>
-              <input
-                type="checkbox"
-                class="toggle"
-                checked={settings.autoUpdateCheck}
-                onchange={(e) =>
-                  saveSettingsNow({ ...settings, autoUpdateCheck: (e.target as HTMLInputElement).checked })}
-              />
-            </div>
           </div>
         </div>
       {/if}
     </main>
 
-    <!-- RIGHT PANEL (Queue / Lyrics) -->
+    <!-- RIGHT PANEL -->
     {#if rightPanel !== "none"}
       <aside class="right-panel">
         <div class="rp-header">
-          <span>{rightPanel === "queue" ? "Sıradaki Şarkılar" : "Şarkı Sözleri"}</span>
-          <button class="icon-btn small" onclick={() => (rightPanel = "none")}><X size={16} /></button>
+          <span>{rightPanel === "queue" ? `Sıra (${queue.length})` : "Şarkı Sözleri"}</span>
+          <div class="rp-head-btns">
+            {#if rightPanel === "queue" && queue.length > 0}
+              <button class="clear-q" onclick={() => { queue = currentTrack ? [currentTrack] : []; queueIndex = currentTrack ? 0 : -1; }}>
+                Temizle
+              </button>
+            {/if}
+            <button class="icon-btn small" onclick={() => (rightPanel = "none")}><X size={16} /></button>
+          </div>
         </div>
 
         {#if rightPanel === "queue"}
           <div class="rp-list">
             {#each queue as track, i}
-              <button
-                class="rp-track"
-                class:active={i === queueIndex}
-                onclick={() => playTrack(track, queue, i)}
-              >
-                <img src={track.thumbnail} alt="" class="rp-art" />
-                <div class="rp-meta">
-                  <div class="truncate rp-title">{track.title}</div>
-                  <div class="truncate rp-artist">{track.artist}</div>
-                </div>
-              </button>
+              <div class="rp-track" class:active={i === queueIndex}>
+                <button class="rp-track-btn" onclick={() => playTrack(track, queue, i)}>
+                  <img src={track.thumbnail} alt="" class="rp-art" />
+                  <div class="rp-meta">
+                    <div class="truncate rp-title">{track.title}</div>
+                    <div class="truncate rp-artist">{track.artist}</div>
+                  </div>
+                </button>
+                <button class="rp-del" onclick={() => removeFromQueue(i)} title="Sıradan çıkar">
+                  <X size={13} />
+                </button>
+              </div>
             {/each}
           </div>
         {:else}
           <div class="lyrics-box">
             {#if lyricsLoading}
               <div class="muted-state">Şarkı sözleri aranıyor...</div>
+            {:else if parsedSyncedLyrics.length > 0}
+              <div class="synced-list">
+                {#each parsedSyncedLyrics as line, idx}
+                  <button
+                    class="lyric-line"
+                    class:active={idx === activeLyricIdx}
+                    class:past={idx < activeLyricIdx}
+                    onclick={() => (audioEl.currentTime = line.time)}
+                  >
+                    {line.text}
+                  </button>
+                {/each}
+              </div>
             {:else if lyrics?.plain}
               <pre class="lyrics-text">{lyrics.plain}</pre>
             {:else}
@@ -1015,17 +1423,25 @@
   <footer class="player-bar">
     <div class="pb-left">
       {#if currentTrack}
-        <img src={currentTrack.thumbnail} alt="" class="pb-art" />
+        <button
+          class="pb-art-btn"
+          onclick={() => {
+            nowPlayingExpanded = !nowPlayingExpanded;
+            if (nowPlayingExpanded && currentTrack) loadLyrics(currentTrack);
+          }}
+          title="Tam Ekran Şimdi Çalıyor"
+        >
+          <img src={currentTrack.thumbnail} alt="" class="pb-art" />
+        </button>
         <div class="pb-info">
           <div class="truncate pb-title">{currentTrack.title}</div>
           <div class="truncate pb-artist">{currentTrack.artist}</div>
         </div>
-        <button
-          class="like-mini"
-          class:liked={likedSet.has(currentTrack.id)}
-          onclick={() => toggleLikeTrack(currentTrack!)}
-        >
+        <button class="mini-act" class:liked={likedSet.has(currentTrack.id)} onclick={() => toggleLikeTrack(currentTrack!)}>
           <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
+        </button>
+        <button class="mini-act" class:done={downloadedSet.has(currentTrack.id)} onclick={() => handleDownloadTrack(currentTrack!)} title="İndir">
+          {#if downloadedSet.has(currentTrack.id)}<Check size={16} />{:else}<Download size={16} />{/if}
         </button>
       {:else}
         <div class="pb-empty">Bir şarkı seç ve dinlemeye başla</div>
@@ -1074,6 +1490,14 @@
     <div class="pb-right">
       <button
         class="ctrl-btn"
+        class:active={settings.eqEnabled}
+        onclick={() => (view = { type: "settings" })}
+        title="Ekolayzer"
+      >
+        <Sliders size={16} />
+      </button>
+      <button
+        class="ctrl-btn"
         class:active={rightPanel === "lyrics"}
         onclick={() => {
           rightPanel = rightPanel === "lyrics" ? "none" : "lyrics";
@@ -1084,15 +1508,13 @@
         <Mic2 size={17} />
       </button>
       <button
-        class="ctrl-btn"
+        class="ctrl-btn queue-btn"
         class:active={rightPanel === "queue"}
         onclick={() => (rightPanel = rightPanel === "queue" ? "none" : "queue")}
         title="Sıra"
       >
         <ListMusic size={17} />
-      </button>
-      <button class="ctrl-btn" onclick={openDeviceModal} title="Mobil Kumanda">
-        <Smartphone size={17} />
+        {#if queue.length > 0}<span class="q-badge">{queue.length}</span>{/if}
       </button>
       <button
         class="ctrl-btn"
@@ -1116,9 +1538,57 @@
           audioEl.volume = volume;
         }}
       />
+      {#if currentTrack}
+        <button
+          class="ctrl-btn"
+          onclick={() => {
+            nowPlayingExpanded = !nowPlayingExpanded;
+            if (nowPlayingExpanded && currentTrack) loadLyrics(currentTrack);
+          }}
+          title="Genişlet"
+        >
+          {#if nowPlayingExpanded}<Minimize2 size={16} />{:else}<Maximize2 size={16} />{/if}
+        </button>
+      {/if}
     </div>
   </footer>
 </div>
+
+<!-- FULL-SCREEN NOW PLAYING + SYNCED LYRICS -->
+{#if nowPlayingExpanded && currentTrack}
+  <div class="np-overlay">
+    <button class="np-close" onclick={() => (nowPlayingExpanded = false)}><X size={20} /></button>
+    <div class="np-grid">
+      <div class="np-left">
+        <img src={currentTrack.thumbnail} alt="" class="np-art" />
+        <h2 class="np-title">{currentTrack.title}</h2>
+        <p class="np-artist">{currentTrack.artist}</p>
+      </div>
+      <div class="np-lyrics">
+        {#if lyricsLoading}
+          <div class="muted-state">Şarkı sözleri aranıyor...</div>
+        {:else if parsedSyncedLyrics.length > 0}
+          <div class="synced-list large">
+            {#each parsedSyncedLyrics as line, idx}
+              <button
+                class="lyric-line"
+                class:active={idx === activeLyricIdx}
+                class:past={idx < activeLyricIdx}
+                onclick={() => (audioEl.currentTime = line.time)}
+              >
+                {line.text}
+              </button>
+            {/each}
+          </div>
+        {:else if lyrics?.plain}
+          <pre class="lyrics-text">{lyrics.plain}</pre>
+        {:else}
+          <div class="muted-state">Bu şarkı için söz bulunamadı.</div>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
 
 <!-- CONTEXT MENU -->
 {#if ctxMenu}
@@ -1126,6 +1596,9 @@
     <button onclick={() => { playTrack(ctxMenu!.track); ctxMenu = null; }}>Hemen Çal</button>
     <button onclick={() => { addToQueue(ctxMenu!.track, true); ctxMenu = null; }}>Sonraki Çal</button>
     <button onclick={() => { addToQueue(ctxMenu!.track, false); ctxMenu = null; }}>Sıraya Ekle</button>
+    <button onclick={() => { handleDownloadTrack(ctxMenu!.track); ctxMenu = null; }}>
+      {downloadedSet.has(ctxMenu.track.id) ? "İndirildi (Çevrimdışı)" : "İndir (Çevrimdışı)"}
+    </button>
     <button onclick={() => { toggleLikeTrack(ctxMenu!.track); ctxMenu = null; }}>
       {likedSet.has(ctxMenu.track.id) ? "Beğeniyi Kaldır" : "Beğenilenlere Ekle"}
     </button>
@@ -1155,9 +1628,8 @@
         <h3>Çalma Listesi Ekle</h3>
         <button class="icon-btn small" onclick={() => (showImportModal = false)}><X size={16} /></button>
       </div>
-
       <div class="modal-sec">
-        <label class="m-label">YouTube veya Spotify Linkinden İçe Aktar</label>
+        <div class="m-label">YouTube veya Spotify Linkinden İçe Aktar</div>
         <div class="m-row">
           <input
             type="text"
@@ -1170,9 +1642,8 @@
         </div>
         {#if importError}<div class="err">{importError}</div>{/if}
       </div>
-
       <div class="modal-sec">
-        <label class="m-label">Veya Yeni Boş Liste Oluştur</label>
+        <div class="m-label">Veya Yeni Boş Liste Oluştur</div>
         <div class="m-row">
           <input type="text" placeholder="Liste adı..." bind:value={newPlaylistName} />
           <button class="ghost-btn" onclick={handleCreatePlaylist}>Oluştur</button>
@@ -1207,399 +1678,187 @@
 {/if}
 
 <style>
-  .shell {
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    background: var(--bg);
-  }
-
+  .shell { display: flex; flex-direction: column; height: 100vh; background: var(--bg); }
   .topbar {
-    height: 52px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 10px 0 14px;
-    border-bottom: 1px solid var(--border);
-    gap: 12px;
-    flex-shrink: 0;
+    height: 52px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); gap: 12px; flex-shrink: 0;
   }
-  .topbar-left, .topbar-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
+  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; }
   .search-wrap {
-    flex: 1;
-    max-width: 460px;
-    display: flex;
-    align-items: center;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 99px;
-    padding: 0 14px;
-    height: 36px;
-    gap: 8px;
+    flex: 1; max-width: 480px; display: flex; align-items: center;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px;
+    padding: 0 14px; height: 36px; gap: 8px; color: var(--text-muted);
   }
-  .search-wrap:focus-within {
-    border-color: var(--accent);
-  }
-  .search-wrap input {
-    flex: 1;
-    background: transparent;
-    border: none;
-    outline: none;
-    font-size: 13.5px;
-  }
+  .search-wrap:focus-within { border-color: var(--accent); color: var(--text); }
+  .search-wrap input { flex: 1; background: transparent; border: none; outline: none; font-size: 13.5px; color: var(--text); }
   .clear-btn { color: var(--text-muted); display: flex; }
 
   .icon-btn {
-    width: 34px;
-    height: 34px;
-    border-radius: 8px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-    transition: background 0.12s, color 0.12s;
+    width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center;
+    justify-content: center; color: var(--text-muted); transition: background 0.12s, color 0.12s;
   }
-  .icon-btn:hover, .icon-btn.active {
-    background: var(--surface-2);
-    color: var(--text);
-  }
+  .icon-btn:hover, .icon-btn.active { background: var(--surface-2); color: var(--text); }
   .icon-btn.small { width: 28px; height: 28px; }
 
   .update-pill {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    background: var(--accent-dim);
-    color: var(--accent);
-    padding: 5px 10px;
-    border-radius: 99px;
-    font-size: 12px;
-    font-weight: 600;
+    display: flex; align-items: center; gap: 5px; background: var(--accent);
+    color: #0a0b0d; padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 700;
   }
 
-  .win-controls {
-    display: flex;
-    margin-left: 6px;
-  }
-  .win-btn {
-    width: 36px;
-    height: 32px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-  }
+  .win-controls { display: flex; margin-left: 6px; }
+  .win-btn { width: 36px; height: 32px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
   .win-btn:hover { background: var(--surface-2); color: var(--text); }
   .win-btn.close:hover { background: #dc2626; color: #fff; }
 
-  .body-grid {
-    flex: 1;
-    display: flex;
-    min-height: 0;
-  }
-
+  .body-grid { flex: 1; display: flex; min-height: 0; }
   .sidebar {
-    width: 232px;
-    background: var(--surface);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    padding: 12px 10px;
-    flex-shrink: 0;
-    transition: width 0.15s ease;
+    width: 236px; background: var(--surface); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 12px 10px; flex-shrink: 0; transition: width 0.15s ease;
   }
   .sidebar.collapsed { width: 66px; align-items: center; }
 
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 4px 8px 14px;
-  }
-  .brand-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 10px var(--accent);
-    flex-shrink: 0;
-  }
-  .brand-name { font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 14px; }
+  .brand-logo { width: 28px; height: 28px; object-fit: contain; flex-shrink: 0; }
+  .brand-name { font-weight: 700; font-size: 15.5px; letter-spacing: -0.02em; }
 
   .nav-list { display: flex; flex-direction: column; gap: 4px; width: 100%; }
   .nav-item {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 9px 10px;
-    border-radius: 8px;
-    color: var(--text-muted);
-    font-weight: 500;
-    width: 100%;
+    display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 8px;
+    color: var(--text-muted); font-weight: 500; width: 100%;
   }
   .nav-item:hover { background: var(--surface-2); color: var(--text); }
   .nav-item.active { background: var(--accent-dim); color: var(--accent); }
-  .nav-item .count { margin-left: auto; font-size: 12px; opacity: 0.7; }
+  .nav-item .count { margin-left: auto; font-size: 11.5px; opacity: 0.75; }
 
   .sidebar-divider { height: 1px; background: var(--border); margin: 12px 4px; width: calc(100% - 8px); }
-
   .lib-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 8px 8px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-subtle);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    width: 100%;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 8px 8px;
+    font-size: 11.5px; font-weight: 600; color: var(--text-subtle); text-transform: uppercase; letter-spacing: 0.05em; width: 100%;
   }
-
-  .playlist-list {
-    flex: 1;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    width: 100%;
-  }
-  .pl-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 8px;
-    border-radius: 8px;
-    text-align: left;
-    width: 100%;
-  }
+  .playlist-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; width: 100%; }
+  .pl-item { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; text-align: left; width: 100%; }
   .pl-item:hover { background: var(--surface-2); }
   .pl-item.active { background: var(--surface-hover); }
-  .pl-thumb {
-    width: 36px;
-    height: 36px;
-    border-radius: 6px;
-    object-fit: cover;
-    flex-shrink: 0;
-    background: var(--surface-2);
-  }
+  .pl-thumb { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
   .pl-thumb.placeholder { display: flex; align-items: center; justify-content: center; color: var(--text-subtle); }
   .pl-meta { min-width: 0; }
   .pl-name { font-size: 13.5px; font-weight: 500; }
   .pl-sub { font-size: 11.5px; color: var(--text-subtle); }
 
-  .main-view {
-    flex: 1;
-    overflow-y: auto;
-    min-width: 0;
+  .main-view { flex: 1; overflow-y: auto; min-width: 0; }
+  .page { padding: 24px 28px 44px; max-width: 1360px; min-height: 100%; }
+  .ambient-top {
+    background: radial-gradient(ellipse 80% 240px at 20% 0%, var(--accent-dim), transparent 72%);
   }
-  .page { padding: 24px 28px 40px; max-width: 1320px; }
-  .greeting, .page-title { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 18px; }
+  .home-header { display: flex; flex-direction: column; gap: 14px; margin-bottom: 22px; }
+  .greeting, .page-title { font-size: 28px; font-weight: 800; letter-spacing: -0.025em; }
+  .mood-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mood-chip {
+    padding: 6px 14px; border-radius: 99px; background: var(--surface-2);
+    border: 1px solid var(--border); font-size: 13px; color: var(--text-muted); font-weight: 500;
+  }
+  .mood-chip:hover { background: var(--surface-hover); color: var(--text); }
+  .mood-chip.active { background: var(--accent); color: #0a0b0d; font-weight: 700; border-color: var(--accent); }
 
-  .quick-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-    gap: 10px;
-    margin-bottom: 28px;
-  }
+  .quick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-bottom: 30px; }
   .quick-card {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-    padding-right: 12px;
-    cursor: pointer;
-    position: relative;
-    transition: background 0.12s;
+    display: flex; align-items: center; gap: 12px; background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border); border-radius: 10px; overflow: hidden; padding-right: 12px;
+    cursor: pointer; transition: background 0.14s, transform 0.14s;
   }
-  .quick-card:hover { background: var(--surface-hover); }
-  .quick-img { width: 52px; height: 52px; object-fit: cover; flex-shrink: 0; }
-  .quick-title { font-weight: 600; font-size: 13.5px; flex: 1; }
+  .quick-card:hover { background: var(--surface-hover); transform: translateY(-1px); }
+  .quick-img { width: 56px; height: 56px; object-fit: cover; flex-shrink: 0; }
+  .quick-text { flex: 1; min-width: 0; }
+  .quick-title { font-weight: 600; font-size: 13.5px; }
+  .quick-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
   .quick-play {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #0a0b0d;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    opacity: 0;
-    transition: opacity 0.12s;
+    width: 36px; height: 36px; border-radius: 50%; background: var(--accent); color: #0a0b0d;
+    display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity 0.12s;
   }
   .quick-card:hover .quick-play { opacity: 1; }
 
-  .shelf { margin-bottom: 28px; }
-  .shelf h2 { font-size: 18px; font-weight: 700; margin-bottom: 14px; }
-  .card-row {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: 16px;
-  }
+  .shelf { margin-bottom: 30px; }
+  .shelf h2 { font-size: 19px; font-weight: 700; margin-bottom: 14px; letter-spacing: -0.015em; }
+  .card-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(162px, 1fr)); gap: 16px; }
   .music-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px;
-    cursor: pointer;
-    transition: background 0.14s;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; cursor: pointer; transition: background 0.15s, transform 0.15s, border-color 0.15s;
   }
-  .music-card:hover { background: var(--surface-hover); }
+  .music-card:hover { background: var(--surface-hover); transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.12); }
   .card-art-wrap { position: relative; margin-bottom: 10px; }
   .card-art { width: 100%; aspect-ratio: 1; border-radius: 8px; object-fit: cover; display: block; background: var(--surface-2); }
   .card-play {
-    position: absolute;
-    right: 8px;
-    bottom: 8px;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #0a0b0d;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    opacity: 0;
-    transform: translateY(4px);
-    transition: opacity 0.14s, transform 0.14s;
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+    position: absolute; right: 8px; bottom: 8px; width: 42px; height: 42px; border-radius: 50%;
+    background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center;
+    opacity: 0; transform: translateY(5px); transition: opacity 0.14s, transform 0.14s;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
   }
   .music-card:hover .card-play { opacity: 1; transform: translateY(0); }
   .card-title { font-weight: 600; font-size: 13.5px; margin-bottom: 3px; }
   .card-sub { font-size: 12px; color: var(--text-muted); }
 
-  .hero { display: flex; align-items: flex-end; gap: 22px; margin-bottom: 24px; }
-  .hero-art { width: 164px; height: 164px; border-radius: 12px; object-fit: cover; flex-shrink: 0; }
-  .liked-hero {
-    background: linear-gradient(135deg, var(--accent), #272213);
-    color: #0a0b0d;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
+  .hero { display: flex; align-items: flex-end; gap: 22px; margin-bottom: 26px; }
+  .hero-art { width: 172px; height: 172px; border-radius: 14px; object-fit: cover; flex-shrink: 0; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); }
+  .liked-hero { background: linear-gradient(135deg, var(--accent), #241e10); color: #0a0b0d; display: flex; align-items: center; justify-content: center; }
   .hero-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); }
-  .hero-info h1 { font-size: 32px; font-weight: 800; margin: 4px 0 6px; }
+  .hero-info h1 { font-size: 34px; font-weight: 800; margin: 4px 0 6px; letter-spacing: -0.02em; }
   .hero-info p { color: var(--text-muted); margin-bottom: 14px; }
   .hero-btns { display: flex; gap: 10px; }
-  .primary-play {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: var(--accent);
-    color: #0a0b0d;
-    font-weight: 700;
-    padding: 10px 22px;
-    border-radius: 99px;
-  }
-  .ghost-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    padding: 9px 16px;
-    border-radius: 99px;
-    font-size: 13px;
-  }
+  .primary-play { display: inline-flex; align-items: center; gap: 8px; background: var(--accent); color: #0a0b0d; font-weight: 700; padding: 10px 24px; border-radius: 99px; }
+  .ghost-btn { display: inline-flex; align-items: center; gap: 6px; background: var(--surface-2); border: 1px solid var(--border); padding: 9px 16px; border-radius: 99px; font-size: 13px; }
 
   .track-table { display: flex; flex-direction: column; }
-  .track-head, .track-row {
-    display: grid;
-    grid-template-columns: 36px 1fr 220px 84px;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 12px;
-  }
-  .track-head {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-subtle);
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 4px;
-  }
+  .track-head, .track-row { display: grid; grid-template-columns: 36px 1fr 200px 148px; align-items: center; gap: 12px; padding: 8px 12px; }
+  .track-head { font-size: 11.5px; font-weight: 600; color: var(--text-subtle); border-bottom: 1px solid var(--border); margin-bottom: 4px; }
   .track-head .right { text-align: right; }
-  .track-row {
-    border-radius: 8px;
-    cursor: pointer;
-    transition: background 0.1s;
-  }
+  .track-row { border-radius: 8px; cursor: pointer; transition: background 0.1s; }
   .track-row:hover { background: var(--surface-2); }
   .track-row.playing .row-title { color: var(--accent); }
   .idx { color: var(--text-subtle); font-size: 13px; }
   .track-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .row-art { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
+  .row-art { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
   .track-text { min-width: 0; }
   .row-title { font-weight: 500; font-size: 14px; }
   .row-artist { font-size: 12.5px; color: var(--text-muted); }
   .row-album { font-size: 13px; color: var(--text-muted); }
   .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
-  .row-dur { font-size: 12.5px; color: var(--text-subtle); font-variant-numeric: tabular-nums; }
-  .like-mini { color: var(--text-subtle); display: flex; }
-  .like-mini.liked { color: var(--accent); }
+  .row-dur { font-size: 12.5px; color: var(--text-subtle); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
+  .mini-act { color: var(--text-subtle); display: flex; align-items: center; padding: 3px; border-radius: 6px; }
+  .mini-act:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+  .mini-act.liked, .mini-act.done { color: var(--accent); }
 
-  .right-panel {
-    width: 300px;
-    background: var(--surface);
-    border-left: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-  }
-  .rp-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 16px;
-    font-weight: 600;
-    border-bottom: 1px solid var(--border);
-  }
+  .right-panel { width: 310px; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; }
+  .rp-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; font-weight: 600; border-bottom: 1px solid var(--border); }
+  .rp-head-btns { display: flex; align-items: center; gap: 6px; }
+  .clear-q { font-size: 12px; color: var(--text-muted); padding: 4px 8px; border-radius: 6px; }
+  .clear-q:hover { background: var(--surface-2); color: var(--text); }
   .rp-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
-  .rp-track {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 8px;
-    border-radius: 8px;
-    text-align: left;
-    width: 100%;
-  }
+  .rp-track { display: flex; align-items: center; border-radius: 8px; padding-right: 6px; }
   .rp-track:hover { background: var(--surface-2); }
   .rp-track.active { background: var(--accent-dim); }
+  .rp-track-btn { flex: 1; display: flex; align-items: center; gap: 10px; padding: 6px 8px; text-align: left; min-width: 0; }
   .rp-art { width: 38px; height: 38px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }
   .rp-meta { min-width: 0; }
   .rp-title { font-size: 13px; font-weight: 500; }
   .rp-artist { font-size: 11.5px; color: var(--text-muted); }
+  .rp-del { color: var(--text-subtle); padding: 4px; border-radius: 4px; }
+  .rp-del:hover { color: var(--text); }
 
   .lyrics-box { flex: 1; overflow-y: auto; padding: 18px; }
-  .lyrics-text {
-    white-space: pre-wrap;
-    font-family: inherit;
-    font-size: 14.5px;
-    line-height: 1.7;
-    color: var(--text);
-  }
+  .lyrics-text { white-space: pre-wrap; font-family: inherit; font-size: 14.5px; line-height: 1.75; color: var(--text); }
+  .synced-list { display: flex; flex-direction: column; gap: 10px; }
+  .synced-list.large .lyric-line { font-size: 20px; }
+  .lyric-line { text-align: left; font-size: 15px; line-height: 1.5; color: var(--text-subtle); transition: color 0.15s, transform 0.15s; }
+  .lyric-line.past { color: var(--text-muted); }
+  .lyric-line.active { color: var(--accent); font-weight: 700; transform: scale(1.02); transform-origin: left; }
 
   .player-bar {
-    height: 76px;
-    background: var(--surface);
-    border-top: 1px solid var(--border);
-    display: grid;
-    grid-template-columns: 1fr 1.3fr 1fr;
-    align-items: center;
-    padding: 0 18px;
-    gap: 16px;
-    flex-shrink: 0;
+    height: 78px; background: var(--surface); border-top: 1px solid var(--border);
+    display: grid; grid-template-columns: 1fr 1.35fr 1fr; align-items: center; padding: 0 18px; gap: 16px; flex-shrink: 0;
   }
   .pb-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .pb-art { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+  .pb-art-btn { display: flex; border-radius: 8px; overflow: hidden; flex-shrink: 0; }
+  .pb-art { width: 50px; height: 50px; object-fit: cover; }
   .pb-info { min-width: 0; }
   .pb-title { font-weight: 600; font-size: 13.5px; }
   .pb-artist { font-size: 12px; color: var(--text-muted); }
@@ -1607,57 +1866,53 @@
 
   .pb-center { display: flex; flex-direction: column; align-items: center; gap: 6px; }
   .pb-controls { display: flex; align-items: center; gap: 14px; }
-  .ctrl-btn { color: var(--text-muted); display: flex; align-items: center; justify-content: center; padding: 4px; }
+  .ctrl-btn { color: var(--text-muted); display: flex; align-items: center; justify-content: center; padding: 4px; position: relative; }
   .ctrl-btn:hover, .ctrl-btn.active { color: var(--accent); }
-  .play-circle {
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #0a0b0d;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+  .q-badge {
+    position: absolute; top: -4px; right: -6px; background: var(--accent); color: #0a0b0d;
+    font-size: 10px; font-weight: 700; padding: 1px 4px; border-radius: 99px;
   }
-  .progress-row { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 500px; }
+  .play-circle { width: 38px; height: 38px; border-radius: 50%; background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center; }
+  .progress-row { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 520px; }
   .time { font-size: 11px; color: var(--text-subtle); font-variant-numeric: tabular-nums; min-width: 32px; }
   .seek-bar, .vol-bar { accent-color: var(--accent); height: 4px; cursor: pointer; }
   .seek-bar { flex: 1; }
-  .vol-bar { width: 90px; }
-
+  .vol-bar { width: 88px; }
   .pb-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 
-  .settings-page { max-width: 720px; }
-  .setting-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 18px 20px;
-    margin-bottom: 16px;
+  .np-overlay {
+    position: fixed; inset: 52px 0 78px 0; z-index: 600;
+    background: radial-gradient(circle at 25% 30%, var(--accent-dim), var(--bg) 68%);
+    display: flex; align-items: center; justify-content: center; padding: 36px;
   }
+  .np-close { position: absolute; top: 18px; right: 22px; color: var(--text-muted); padding: 8px; border-radius: 8px; }
+  .np-close:hover { background: var(--surface-2); color: var(--text); }
+  .np-grid { display: grid; grid-template-columns: 340px 1fr; gap: 48px; width: 100%; max-width: 1040px; height: 100%; align-items: center; }
+  .np-left { text-align: center; }
+  .np-art { width: 300px; height: 300px; border-radius: 18px; object-fit: cover; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6); margin-bottom: 18px; }
+  .np-title { font-size: 24px; font-weight: 800; margin-bottom: 6px; }
+  .np-artist { font-size: 15px; color: var(--text-muted); }
+  .np-lyrics { height: 100%; overflow-y: auto; padding: 12px 8px; }
+
+  .settings-page { max-width: 760px; }
+  .setting-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
   .setting-card h3 { font-size: 14px; font-weight: 700; color: var(--accent); margin-bottom: 14px; }
-  .setting-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 0;
-    border-top: 1px solid var(--border);
-  }
+  .eq-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .eq-head h3 { margin-bottom: 0; }
+  .eq-sliders { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-top: 10px; }
+  .eq-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .eq-col input { width: 100%; accent-color: var(--accent); }
+  .eq-db { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+  .eq-freq { font-size: 11.5px; color: var(--text-muted); }
+  .upd-btns { display: flex; gap: 8px; }
+
+  .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--border); gap: 12px; }
   .setting-row:first-of-type { border-top: none; padding-top: 0; }
   .s-label { font-weight: 500; font-size: 14px; }
   .s-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
-  .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-  .preset-chip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 12px;
-    border-radius: 99px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-size: 12.5px;
-  }
-  .preset-chip.selected { border-color: var(--accent); }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .preset-chip { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; }
+  .preset-chip.selected { border-color: var(--accent); color: var(--accent); }
   .swatch { width: 16px; height: 16px; border-radius: 50%; border: 2px solid; display: flex; align-items: center; justify-content: center; }
   .swatch-dot { width: 6px; height: 6px; border-radius: 50%; }
   .color-inputs { display: flex; gap: 18px; }
@@ -1668,83 +1923,32 @@
   .toggle { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
 
   .ctx-menu {
-    position: fixed;
-    z-index: 999;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 6px;
-    min-width: 196px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    display: flex;
-    flex-direction: column;
+    position: fixed; z-index: 999; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 6px; min-width: 204px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+    display: flex; flex-direction: column;
   }
-  .ctx-menu button {
-    text-align: left;
-    padding: 8px 10px;
-    border-radius: 6px;
-    font-size: 13px;
-  }
+  .ctx-menu button { text-align: left; padding: 8px 10px; border-radius: 6px; font-size: 13px; }
   .ctx-menu button:hover { background: var(--surface-hover); color: var(--accent); }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
 
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.65);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-  .modal {
-    width: 480px;
-    max-width: 92vw;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 20px;
-  }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+  .modal { width: 480px; max-width: 92vw; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
   .qr-modal { width: 360px; text-align: center; }
   .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
   .modal-sec { margin-bottom: 16px; }
-  .m-label { display: block; font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px; }
+  .m-label { font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px; }
   .m-row { display: flex; gap: 8px; }
-  .m-row input {
-    flex: 1;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 9px 12px;
-    outline: none;
-  }
-  .accent-btn {
-    background: var(--accent);
-    color: #0a0b0d;
-    font-weight: 700;
-    padding: 9px 16px;
-    border-radius: 8px;
-    white-space: nowrap;
-  }
+  .m-row input { flex: 1; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; outline: none; }
+  .accent-btn { background: var(--accent); color: #0a0b0d; font-weight: 700; padding: 9px 16px; border-radius: 8px; white-space: nowrap; }
   .err { color: #f87171; font-size: 12px; margin-top: 6px; }
   .qr-desc { font-size: 13px; color: var(--text-muted); margin-bottom: 14px; }
   .qr-box { background: #fff; padding: 12px; border-radius: 12px; display: inline-block; margin-bottom: 10px; }
   .qr-url { font-size: 12px; color: var(--accent); font-family: monospace; margin-bottom: 4px; }
   .qr-status { font-size: 12px; color: var(--text-muted); }
-
   .muted-state { color: var(--text-muted); padding: 24px 0; font-size: 14px; }
   .toast {
-    position: fixed;
-    bottom: 92px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: var(--surface-2);
-    border: 1px solid var(--accent);
-    color: var(--text);
-    padding: 9px 18px;
-    border-radius: 99px;
-    font-size: 13px;
-    z-index: 1200;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    position: fixed; bottom: 92px; left: 50%; transform: translateX(-50%); background: var(--surface-2);
+    border: 1px solid var(--accent); color: var(--text); padding: 9px 18px; border-radius: 99px;
+    font-size: 13px; z-index: 1200; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   }
 </style>

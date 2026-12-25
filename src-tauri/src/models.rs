@@ -13,6 +13,15 @@ pub struct Track {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DownloadedTrack {
+    pub track: Track,
+    pub file_path: String,
+    pub file_size: u64,
+    pub downloaded_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: String,
     pub name: String,
@@ -30,7 +39,7 @@ pub struct HomeCard {
     pub title: String,
     pub subtitle: String,
     pub thumbnail: String,
-    pub kind: String, // "track" | "playlist" | "album"
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +62,7 @@ pub struct StreamInfo {
     pub video_id: String,
     pub stream_url: String,
     pub mime_type: String,
+    pub user_agent: String,
     pub bitrate: u64,
     pub content_length: Option<u64>,
 }
@@ -70,13 +80,27 @@ pub struct LyricsResult {
 pub struct AppSettings {
     pub bg_color: String,
     pub accent_color: String,
-    pub audio_quality: String,     // "low" | "normal" | "high"
-    pub data_saver: bool,          // smaller thumbnails + lower bitrate preference
+    pub audio_quality: String,
+    pub data_saver: bool,
     pub discord_rpc: bool,
     pub minimize_to_tray: bool,
     pub auto_start: bool,
     pub auto_update_check: bool,
     pub volume: f64,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands: [f64; 5],
+}
+
+fn default_eq_preset() -> String {
+    "flat".to_string()
+}
+
+fn default_eq_bands() -> [f64; 5] {
+    [0.0, 0.0, 0.0, 0.0, 0.0]
 }
 
 impl Default for AppSettings {
@@ -91,6 +115,9 @@ impl Default for AppSettings {
             auto_start: false,
             auto_update_check: true,
             volume: 0.8,
+            eq_enabled: false,
+            eq_preset: default_eq_preset(),
+            eq_bands: default_eq_bands(),
         }
     }
 }
@@ -104,7 +131,7 @@ pub struct PlayerState {
     pub duration_sec: f64,
     pub volume: f64,
     pub shuffle: bool,
-    pub repeat: String, // "off" | "all" | "one"
+    pub repeat: String,
     pub queue: Vec<Track>,
     pub queue_index: usize,
 }
@@ -126,5 +153,6 @@ pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub release_url: String,
+    pub download_url: Option<String>,
     pub notes: String,
 }

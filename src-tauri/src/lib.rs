@@ -9,8 +9,8 @@ use db::Database;
 use discord::{DiscordCmd, DiscordRpc};
 use innertube::InnerTube;
 use models::{
-    AppSettings, DeviceLinkInfo, HomeSection, LyricsResult, PlayerState, Playlist, SearchResults,
-    Track, UpdateCheckResult,
+    AppSettings, DeviceLinkInfo, DownloadedTrack, HomeSection, LyricsResult, PlayerState, Playlist,
+    SearchResults, Track, UpdateCheckResult,
 };
 use server::LocalServerState;
 use std::sync::Arc;
@@ -195,6 +195,79 @@ fn get_device_link_info(state: State<'_, AppState>) -> Result<DeviceLinkInfo, St
 }
 
 #[tauri::command]
+fn get_downloads(state: State<'_, AppState>) -> Vec<DownloadedTrack> {
+    state.db.get_downloads()
+}
+
+#[tauri::command]
+async fn download_track(state: State<'_, AppState>, track: Track) -> Result<DownloadedTrack, String> {
+    let settings = state.db.get_settings();
+    let info = state
+        .yt
+        .resolve_stream(&track.id, &settings.audio_quality)
+        .await?;
+
+    let resp = state
+        .yt
+        .http_client()
+        .get(&info.stream_url)
+        .header(reqwest::header::USER_AGENT, &info.user_agent)
+        .send()
+        .await
+        .map_err(|e| format!("İndirme hatası: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Sunucu hatası: {}", resp.status()));
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let ext = if info.mime_type.contains("webm") { "webm" } else { "m4a" };
+    let file_path = state.db.downloads_dir.join(format!("{}.{}", track.id, ext));
+    tokio::fs::write(&file_path, &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state.db.save_download(
+        &track,
+        file_path.to_string_lossy().as_ref(),
+        bytes.len() as u64,
+    )
+}
+
+#[tauri::command]
+fn delete_download(state: State<'_, AppState>, video_id: String) -> Result<(), String> {
+    state.db.delete_download(&video_id)
+}
+
+#[tauri::command]
+async fn download_and_install_update(state: State<'_, AppState>, url: String) -> Result<(), String> {
+    let resp = state
+        .yt
+        .http_client()
+        .get(&url)
+        .header("User-Agent", "ChesterMusic/3.1")
+        .send()
+        .await
+        .map_err(|e| format!("Güncelleme indirilemedi: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("İndirme HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let path = std::env::temp_dir().join("ChesterMusic-Setup-Update.exe");
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&path)
+            .spawn()
+            .map_err(|e| format!("Kurulum başlatılamadı: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let resp = state
@@ -202,7 +275,7 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
         .http_client()
         .get("https://api.github.com/repos/Zeki-wq/Ollie--musicplayer/releases/latest")
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "ChesterMusic/3.0")
+        .header("User-Agent", "ChesterMusic/3.1")
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -213,6 +286,7 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
             current_version: current.clone(),
             latest_version: current,
             release_url: "https://github.com/Zeki-wq/Ollie--musicplayer/releases".to_string(),
+            download_url: None,
             notes: String::new(),
         });
     }
@@ -234,12 +308,26 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let download_url = val
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|asset| {
+                let name = asset.get("name")?.as_str()?;
+                if name.ends_with(".exe") {
+                    asset.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
 
     Ok(UpdateCheckResult {
         has_update: tag != current && !tag.is_empty(),
         current_version: current,
         latest_version: tag,
         release_url,
+        download_url,
         notes,
     })
 }
@@ -274,9 +362,10 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let yt_clone = yt.clone();
+            let db_clone = db.clone();
 
             tauri::async_runtime::spawn(async move {
-                if let Ok(srv) = server::start_local_server(yt_clone, handle.clone()).await {
+                if let Ok(srv) = server::start_local_server(db_clone, yt_clone, handle.clone()).await {
                     let st = handle.state::<AppState>();
                     let _ = st.server.set(srv);
                     let _ = handle.emit("server-ready", ());
@@ -361,6 +450,10 @@ pub fn run() {
             import_playlist_url,
             sync_player_state,
             get_device_link_info,
+            get_downloads,
+            download_track,
+            delete_download,
+            download_and_install_update,
             check_updates,
         ])
         .run(tauri::generate_context!())

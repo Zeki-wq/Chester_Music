@@ -1,3 +1,4 @@
+use crate::db::Database;
 use crate::innertube::InnerTube;
 use crate::models::{DeviceLinkInfo, PlayerState};
 use axum::{
@@ -22,6 +23,7 @@ use tokio::sync::{broadcast, RwLock};
 
 #[derive(Clone)]
 pub struct LocalServerState {
+    pub db: Arc<Database>,
     pub yt: InnerTube,
     pub player_state: Arc<RwLock<PlayerState>>,
     pub state_tx: broadcast::Sender<String>,
@@ -36,6 +38,7 @@ struct StreamQuery {
 }
 
 pub async fn start_local_server(
+    db: Arc<Database>,
     yt: InnerTube,
     app_handle: AppHandle,
 ) -> Result<LocalServerState, String> {
@@ -49,6 +52,7 @@ pub async fn start_local_server(
 
     let (state_tx, _) = broadcast::channel::<String>(32);
     let state = LocalServerState {
+        db,
         yt,
         player_state: Arc::new(RwLock::new(PlayerState::default())),
         state_tx,
@@ -113,6 +117,53 @@ async fn stream_audio(
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response {
+    // 1) Serve offline downloaded file directly if available (0 bytes internet!)
+    if let Some(local_path) = state.db.get_download_path(&video_id) {
+        if let Ok(bytes) = tokio::fs::read(&local_path).await {
+            let total = bytes.len();
+            let mime = if local_path.ends_with(".webm") {
+                "audio/webm"
+            } else {
+                "audio/mp4"
+            };
+            if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                if let Some(r) = range_val.strip_prefix("bytes=") {
+                    let mut parts = r.split('-');
+                    let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let end: usize = parts
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(total.saturating_sub(1))
+                        .min(total.saturating_sub(1));
+                    if start <= end && start < total {
+                        let slice = bytes[start..=end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {}-{}/{}", start, end, total),
+                            )
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .body(Body::from(slice))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                }
+            }
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
+    // 2) Otherwise stream from YouTube with matching client User-Agent
     let quality = q.quality.unwrap_or_else(|| "normal".to_string());
     let stream_info = match state.yt.resolve_stream(&video_id, &quality).await {
         Ok(info) => info,
@@ -121,7 +172,11 @@ async fn stream_audio(
         }
     };
 
-    let mut req = state.yt.http_client().get(&stream_info.stream_url);
+    let mut req = state
+        .yt
+        .http_client()
+        .get(&stream_info.stream_url)
+        .header(header::USER_AGENT, &stream_info.user_agent);
     if let Some(range) = headers.get(header::RANGE) {
         req = req.header(header::RANGE, range);
     }

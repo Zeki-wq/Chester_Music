@@ -1,10 +1,11 @@
-use crate::models::{AppSettings, Playlist, Track};
+use crate::models::{AppSettings, DownloadedTrack, Playlist, Track};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub struct Database {
     conn: Mutex<Connection>,
+    pub downloads_dir: PathBuf,
 }
 
 impl Database {
@@ -12,7 +13,8 @@ impl Database {
         let base_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ChesterMusic");
-        std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+        let downloads_dir = base_dir.join("downloads");
+        std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
         let db_path = base_dir.join("chester.db");
 
         let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
@@ -46,6 +48,18 @@ impl Database {
                 played_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                duration_sec INTEGER NOT NULL,
+                thumbnail TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                downloaded_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS playlists (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -72,6 +86,7 @@ impl Database {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            downloads_dir,
         })
     }
 
@@ -343,6 +358,89 @@ impl Database {
             params![playlist_id, track_id],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_download(
+        &self,
+        track: &Track,
+        file_path: &str,
+        file_size: u64,
+    ) -> Result<DownloadedTrack, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT OR REPLACE INTO downloads
+             (id, title, artist, album, duration_sec, thumbnail, file_path, file_size, downloaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                track.id,
+                track.title,
+                track.artist,
+                track.album,
+                track.duration_sec,
+                track.thumbnail,
+                file_path,
+                file_size,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(DownloadedTrack {
+            track: track.clone(),
+            file_path: file_path.to_string(),
+            file_size,
+            downloaded_at: now,
+        })
+    }
+
+    pub fn get_downloads(&self) -> Vec<DownloadedTrack> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id, title, artist, album, duration_sec, thumbnail, file_path, file_size, downloaded_at
+             FROM downloads ORDER BY downloaded_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |row| {
+            Ok(DownloadedTrack {
+                track: Track {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    artist: row.get(2)?,
+                    album: row.get(3)?,
+                    duration_sec: row.get(4)?,
+                    thumbnail: row.get(5)?,
+                },
+                file_path: row.get(6)?,
+                file_size: row.get(7)?,
+                downloaded_at: row.get(8)?,
+            })
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_download_path(&self, video_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT file_path FROM downloads WHERE id = ?1",
+            params![video_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|p| std::path::Path::new(p).exists())
+    }
+
+    pub fn delete_download(&self, video_id: &str) -> Result<(), String> {
+        if let Some(path) = self.get_download_path(video_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![video_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }

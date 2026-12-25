@@ -7,6 +7,13 @@ export interface Track {
   thumbnail: string;
 }
 
+export interface DownloadedTrack {
+  track: Track;
+  filePath: string;
+  fileSize: number;
+  downloadedAt: number;
+}
+
 export interface Playlist {
   id: string;
   name: string;
@@ -51,6 +58,9 @@ export interface AppSettings {
   autoStart: boolean;
   autoUpdateCheck: boolean;
   volume: number;
+  eqEnabled: boolean;
+  eqPreset: string;
+  eqBands: number[];
 }
 
 export interface DeviceLinkInfo {
@@ -66,5 +76,6 @@ export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
   releaseUrl: string;
+  downloadUrl?: string | null;
   notes: string;
 }

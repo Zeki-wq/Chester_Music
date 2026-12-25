@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   DeviceLinkInfo,
+  DownloadedTrack,
   HomeSection,
   LyricsResult,
   Playlist,
@@ -39,9 +40,14 @@ export const api = {
     invoke<void>("remove_track_from_playlist", { playlistId, trackId }),
   importPlaylistUrl: (url: string) => invoke<Playlist>("import_playlist_url", { url }),
 
+  getDownloads: () => invoke<DownloadedTrack[]>("get_downloads"),
+  downloadTrack: (track: Track) => invoke<DownloadedTrack>("download_track", { track }),
+  deleteDownload: (videoId: string) => invoke<void>("delete_download", { videoId }),
+
   syncPlayerState: (playerState: unknown) => invoke<void>("sync_player_state", { playerState }),
   getDeviceLinkInfo: () => invoke<DeviceLinkInfo>("get_device_link_info"),
   checkUpdates: () => invoke<UpdateCheckResult>("check_updates"),
+  downloadAndInstallUpdate: (url: string) => invoke<void>("download_and_install_update", { url }),
 };
 
 export function formatTime(sec: number): string {
@@ -49,4 +55,27 @@ export function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface LyricLine {
+  time: number;
+  text: string;
+}
+
+export function parseLrc(lrc: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  for (const raw of lrc.split("\n")) {
+    const m = raw.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+    if (m) {
+      const time = parseInt(m[1], 10) * 60 + parseFloat(m[2]);
+      const text = m[3].trim();
+      if (text) lines.push({ time, text });
+    }
+  }
+  return lines;
 }

@@ -6,6 +6,7 @@ import type {
   DeviceLinkInfo,
   DownloadedTrack,
   HomeSection,
+  ListeningStats,
   LyricsResult,
   Playlist,
   ProfileImportPreview,
@@ -39,6 +40,10 @@ export const api = {
   toggleLike: (track: Track) => invoke<boolean>("toggle_like", { track }),
   getHistory: () => invoke<Track[]>("get_history"),
   recordHistory: (track: Track) => invoke<void>("record_history", { track }),
+  recordPlayStat: (track: Track, listenedSec: number) =>
+    invoke<void>("record_play_stat", { track, listenedSec }),
+  getListeningStats: (period: string) =>
+    invoke<ListeningStats>("get_listening_stats", { period }),
 
   getPlaylists: () => invoke<Playlist[]>("get_playlists"),
   createPlaylist: (name: string) => invoke<Playlist>("create_playlist", { name }),
@@ -77,6 +82,16 @@ export function formatTime(sec: number): string {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatListenTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "0 dk";
+  const totalMin = Math.floor(sec / 60);
+  if (totalMin < 1) return "< 1 dk";
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours === 0) return `${mins} dk`;
+  return mins > 0 ? `${hours} sa ${mins} dk` : `${hours} sa`;
 }
 
 export interface LyricLine {

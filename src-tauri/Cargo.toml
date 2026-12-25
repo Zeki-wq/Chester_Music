@@ -1,6 +1,6 @@
 [package]
 name = "chester-music"
-version = "4.0.0"
+version = "4.1.0"
 description = "Chester Music — Ultra-fast, lightweight YouTube Music client"
 authors = ["Zeki"]
 edition = "2021"

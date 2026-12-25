@@ -94,7 +94,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Initialize Tauri Android & Enable Local Audio Cleartext & Wi-Fi Permissions
+      - name: Initialize Tauri Android & Configure Media Notification Service
         run: |
           npx tauri android init --ci
           python3 -c '
@@ -106,6 +106,9 @@ jobs:
           else:
               s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
           perms = [
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.POST_NOTIFICATIONS",
               "android.permission.WAKE_LOCK",
               "android.permission.ACCESS_WIFI_STATE",
               "android.permission.CHANGE_WIFI_MULTICAST_STATE",
@@ -116,9 +119,13 @@ jobs:
                   add_lines += f"    <uses-permission android:name=\"{perm}\" />\n"
           if add_lines:
               s = s.replace("<application", add_lines + "    <application", 1)
+          if "ChesterMediaService" not in s:
+              svc = "        <service\n            android:name=\".ChesterMediaService\"\n            android:exported=\"false\"\n            android:foregroundServiceType=\"mediaPlayback\" />\n"
+              s = s.replace("</application>", svc + "    </application>", 1)
           open(p, "w").write(s)
           '
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
+          cp src-tauri/android-media/*.kt src-tauri/gen/android/app/src/main/java/com/chester/music/
 
       - name: Build Android APK (aarch64 + armv7)
         run: |

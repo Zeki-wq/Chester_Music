@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, DownloadedTrack, LibrarySyncPayload, Playlist, SyncLikedItem, SyncPlaylistItem,
-    Track,
+    AppSettings, ArtistStat, DownloadedTrack, LibrarySyncPayload, ListeningStats, Playlist,
+    SyncLikedItem, SyncPlaylistItem, Track, TrackStat,
 };
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -88,6 +88,18 @@ impl Database {
                 deleted_at INTEGER NOT NULL,
                 PRIMARY KEY (entity_type, entity_id)
             );
+
+            CREATE TABLE IF NOT EXISTS play_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                thumbnail TEXT NOT NULL,
+                listened_sec INTEGER NOT NULL,
+                played_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_play_stats_played_at ON play_stats(played_at);
             ",
         )
         .map_err(|e| e.to_string())?;
@@ -885,6 +897,130 @@ impl Database {
             file_size,
             downloaded_at: now,
         })
+    }
+
+    pub fn record_play_stat(&self, track: &Track, listened_sec: u64) {
+        if listened_sec < 15 || track.id.trim().is_empty() {
+            return;
+        }
+        let clamped = listened_sec.min(1800) as i64;
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO play_stats (track_id, title, artist, thumbnail, listened_sec, played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                track.id,
+                track.title,
+                track.artist,
+                track.thumbnail,
+                clamped,
+                now
+            ],
+        );
+    }
+
+    pub fn get_listening_stats(&self, period: &str) -> ListeningStats {
+        let now = chrono::Utc::now().timestamp();
+        let since: i64 = match period {
+            "month" => now - 30 * 86400,
+            "year" => now - 365 * 86400,
+            _ => 0,
+        };
+
+        let conn = self.conn.lock().unwrap();
+
+        let (total_sec, total_plays, unique_artists, unique_tracks): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(listened_sec), 0), COUNT(*), COUNT(DISTINCT artist), COUNT(DISTINCT track_id)
+                 FROM play_stats WHERE played_at >= ?1",
+                params![since],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0));
+
+        // Top artists by total listened time then play count
+        let mut top_artists = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT artist, COUNT(*) as cnt, SUM(listened_sec) as sec, MAX(thumbnail) as thumb
+             FROM play_stats
+             WHERE played_at >= ?1 AND artist != '' AND artist != 'Bilinmeyen Sanatçı'
+             GROUP BY artist
+             ORDER BY sec DESC, cnt DESC
+             LIMIT 10",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since], |r| {
+                Ok(ArtistStat {
+                    artist: r.get(0)?,
+                    play_count: r.get::<_, i64>(1)?.max(0) as u64,
+                    total_sec: r.get::<_, i64>(2)?.max(0) as u64,
+                    thumbnail: r.get(3)?,
+                })
+            }) {
+                top_artists = rows.flatten().collect();
+            }
+        }
+
+        // Top tracks by play count then total listened time
+        let mut top_tracks = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT track_id, MAX(title), MAX(artist), MAX(thumbnail), COUNT(*) as cnt, SUM(listened_sec) as sec
+             FROM play_stats
+             WHERE played_at >= ?1
+             GROUP BY track_id
+             ORDER BY cnt DESC, sec DESC
+             LIMIT 10",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since], |r| {
+                Ok(TrackStat {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    artist: r.get(2)?,
+                    thumbnail: r.get(3)?,
+                    play_count: r.get::<_, i64>(4)?.max(0) as u64,
+                    total_sec: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            }) {
+                top_tracks = rows.flatten().collect();
+            }
+        }
+
+        // Peak listening hour in local time
+        let mut hour_buckets = [0u64; 24];
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT played_at, listened_sec FROM play_stats WHERE played_at >= ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (ts, sec) in rows.flatten() {
+                    if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+                        let local_dt: chrono::DateTime<chrono::Local> = dt.into();
+                        let h = chrono::Timelike::hour(&local_dt) as usize;
+                        if h < 24 {
+                            hour_buckets[h] += sec.max(0) as u64;
+                        }
+                    }
+                }
+            }
+        }
+        let peak_hour = hour_buckets
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &v)| v)
+            .filter(|(_, &v)| v > 0)
+            .map(|(h, _)| h as u32);
+
+        ListeningStats {
+            period: period.to_string(),
+            total_sec: total_sec.max(0) as u64,
+            total_plays: total_plays.max(0) as u64,
+            unique_artists: unique_artists.max(0) as u64,
+            unique_tracks: unique_tracks.max(0) as u64,
+            peak_hour,
+            top_artists,
+            top_tracks,
+        }
     }
 
     pub fn get_downloads(&self) -> Vec<DownloadedTrack> {

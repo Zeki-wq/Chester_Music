@@ -131,6 +131,10 @@ pub struct AppSettings {
     pub eq_bands: [f64; 5],
     #[serde(default)]
     pub device_name: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub profile_avatar: String,
 }
 
 fn default_eq_preset() -> String {
@@ -157,6 +161,8 @@ impl Default for AppSettings {
             eq_preset: default_eq_preset(),
             eq_bands: default_eq_bands(),
             device_name: String::new(),
+            profile_name: String::new(),
+            profile_avatar: String::new(),
         }
     }
 }
@@ -268,6 +274,39 @@ pub struct ImportProgress {
     pub current: usize,
     pub total: usize,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistStat {
+    pub artist: String,
+    pub play_count: u64,
+    pub total_sec: u64,
+    pub thumbnail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackStat {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub thumbnail: String,
+    pub play_count: u64,
+    pub total_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningStats {
+    pub period: String,
+    pub total_sec: u64,
+    pub total_plays: u64,
+    pub unique_artists: u64,
+    pub unique_tracks: u64,
+    pub peak_hour: Option<u32>,
+    pub top_artists: Vec<ArtistStat>,
+    pub top_tracks: Vec<TrackStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

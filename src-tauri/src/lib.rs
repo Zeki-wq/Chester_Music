@@ -12,8 +12,8 @@ use discord::{DiscordCmd, DiscordRpc};
 use innertube::InnerTube;
 use models::{
     AppSettings, ArtistProfile, ConnectStatus, DeviceLinkInfo, DownloadedTrack, HomeSection,
-    LyricsResult, PlayerState, Playlist, ProfileImportPreview, RemoteCollection, SearchResults,
-    Track, UpdateCheckResult,
+    ListeningStats, LyricsResult, PlayerState, Playlist, ProfileImportPreview, RemoteCollection,
+    SearchResults, Track, UpdateCheckResult,
 };
 use server::LocalServerState;
 use std::sync::Arc;
@@ -181,6 +181,16 @@ fn get_history(state: State<'_, AppState>) -> Vec<Track> {
 fn record_history(state: State<'_, AppState>, track: Track) {
     state.db.record_history(&track);
     state.trigger_library_sync();
+}
+
+#[tauri::command]
+fn record_play_stat(state: State<'_, AppState>, track: Track, listened_sec: u64) {
+    state.db.record_play_stat(&track, listened_sec);
+}
+
+#[tauri::command]
+fn get_listening_stats(state: State<'_, AppState>, period: String) -> ListeningStats {
+    state.db.get_listening_stats(&period)
 }
 
 #[tauri::command]
@@ -668,6 +678,8 @@ pub fn run() {
             toggle_like,
             get_history,
             record_history,
+            record_play_stat,
+            get_listening_stats,
             get_playlists,
             create_playlist,
             delete_playlist,

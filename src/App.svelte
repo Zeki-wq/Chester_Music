@@ -50,7 +50,7 @@
     Link2,
     Laptop,
   } from "lucide-svelte";
-  import { api, formatBytes, formatTime, parseLrc, sampleArtworkTint } from "./api";
+  import { api, formatBytes, formatListenTime, formatTime, parseLrc, sampleArtworkTint } from "./api";
   import type {
     AppSettings,
     ArtistProfile,
@@ -60,6 +60,7 @@
     HomeCard,
     HomeSection,
     ImportProgress,
+    ListeningStats,
     LyricsResult,
     Playlist,
     ProfileImportPreview,
@@ -76,6 +77,7 @@
     | { type: "search" }
     | { type: "liked" }
     | { type: "downloads" }
+    | { type: "profile" }
     | { type: "artist"; id: string; name: string }
     | {
         type: "playlist";
@@ -150,7 +152,105 @@
     eqPreset: "flat",
     eqBands: [0, 0, 0, 0, 0],
     deviceName: "",
+    profileName: "",
+    profileAvatar: "",
   });
+
+  // Local Listening Stats & Profile (100% on-device SQLite)
+  let statsPeriod = $state<"month" | "year" | "all">("month");
+  let listeningStats = $state<ListeningStats | null>(null);
+  let statsLoading = $state(false);
+  let avatarInputEl: HTMLInputElement | undefined;
+  let statTrack: Track | null = null;
+  let statAccumSec = 0;
+  let statLastTick = 0;
+
+  function flushPlayStat() {
+    if (statTrack && statAccumSec >= 15) {
+      const t = statTrack;
+      const sec = Math.round(statAccumSec);
+      api.recordPlayStat(t, sec).catch(() => {});
+    }
+    statTrack = null;
+    statAccumSec = 0;
+    statLastTick = 0;
+  }
+
+  async function loadStats(period: "month" | "year" | "all" = statsPeriod) {
+    statsPeriod = period;
+    statsLoading = true;
+    try {
+      listeningStats = await api.getListeningStats(period);
+    } catch {
+      listeningStats = null;
+    } finally {
+      statsLoading = false;
+    }
+  }
+
+  function openProfileView() {
+    flushPlayStat();
+    navigate({ type: "profile" });
+    loadStats(statsPeriod);
+  }
+
+  function formatPeakHourLabel(hour: number): string {
+    const hh = `${hour < 10 ? "0" : ""}${hour}:00`;
+    if (hour >= 22 || hour < 5) return `Gece (${hh})`;
+    if (hour < 12) return `Sabah (${hh})`;
+    if (hour < 18) return `Öğleden Sonra (${hh})`;
+    return `Akşam (${hh})`;
+  }
+
+  function handleAvatarFile(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 180;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        saveSettingsNow({ ...settings, profileAvatar: dataUrl });
+        showToast("Profil fotoğrafı güncellendi");
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+    input.value = "";
+  }
+
+  function notifyAndroidMedia(clear = false) {
+    const bridge = (window as any).ChesterAndroid;
+    if (!bridge) return;
+    if (clear || !currentTrack) {
+      try {
+        bridge.clearMedia();
+      } catch {}
+      return;
+    }
+    try {
+      bridge.updateMedia(
+        currentTrack.title || "",
+        currentTrack.artist || "",
+        currentTrack.album || "Chester Music",
+        currentTrack.thumbnail || "",
+        Boolean(isPlaying),
+        Math.round((duration || currentTrack.durationSec || 0) * 1000),
+        Math.round((currentTime || 0) * 1000)
+      );
+    } catch {}
+  }
 
   let homeSections = $state<HomeSection[]>([]);
   let homeLoading = $state(true);
@@ -464,6 +564,11 @@
     const active = queue[queueIndex];
     if (!active) return;
 
+    flushPlayStat();
+    statTrack = active;
+    statAccumSec = 0;
+    statLastTick = startAtSec;
+
     streamRetryCount = 0;
     streamUseWebm = false;
     lastGoodTime = startAtSec;
@@ -512,6 +617,7 @@
   }
 
   function stopLocalPlayback() {
+    flushPlayStat();
     if (!audioEl) return;
     audioEl.pause();
     audioEl.removeAttribute("src");
@@ -525,6 +631,7 @@
     queue = [];
     queueIndex = -1;
     userQueuedCount = 0;
+    notifyAndroidMedia(true);
     syncState();
   }
 
@@ -806,6 +913,7 @@
   }
 
   function syncState() {
+    notifyAndroidMedia(!currentTrack);
     api
       .syncPlayerState({
         currentTrack,
@@ -1172,6 +1280,26 @@
 
   onMount(async () => {
     window.addEventListener("click", () => (ctxMenu = null));
+    window.addEventListener("beforeunload", () => flushPlayStat());
+
+    // Native Android Notification Shade & Lock Screen Media Controls callback
+    (window as any).__chesterNativeMedia = (action: string, value?: number) => {
+      if (action === "play") {
+        if (audioEl && currentTrack) audioEl.play().catch(() => {});
+      } else if (action === "pause") {
+        if (audioEl) audioEl.pause();
+      } else if (action === "toggle") {
+        togglePlay();
+      } else if (action === "next") {
+        playNext();
+      } else if (action === "prev") {
+        playPrev();
+      } else if (action === "seek" && typeof value === "number" && value >= 0) {
+        seekTo(value);
+      } else if (action === "stop") {
+        stopLocalPlayback();
+      }
+    };
     window.addEventListener("keydown", (e) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (e.ctrlKey && e.key.toLowerCase() === "f") {
@@ -1349,13 +1477,28 @@
     if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       duration = audioEl.duration;
     }
+    if (isPlaying && currentTrack) {
+      if (statTrack?.id !== currentTrack.id) {
+        flushPlayStat();
+        statTrack = currentTrack;
+        statAccumSec = 0;
+        statLastTick = currentTime;
+      } else {
+        const dt = currentTime - statLastTick;
+        if (dt > 0 && dt < 2.5) statAccumSec += dt;
+        statLastTick = currentTime;
+      }
+    }
     const now = Date.now();
     if (isPlaying && now - lastStateSyncAt > 3000) {
       lastStateSyncAt = now;
       syncState();
     }
   }}
-  onended={playNext}
+  onended={() => {
+    flushPlayStat();
+    playNext();
+  }}
 ></audio>
 
 <div class="shell" class:mobile-app={isMobile}>
@@ -1381,9 +1524,11 @@
                   ? "Beğenilenler"
                   : view.type === "downloads"
                     ? "İndirilenler"
-                    : view.type === "discover"
-                      ? "Listeler & Keşfet"
-                      : "Ayarlar"}
+                    : view.type === "profile"
+                      ? "Profil & Özet"
+                      : view.type === "discover"
+                        ? "Listeler & Keşfet"
+                        : "Ayarlar"}
           </span>
         {/if}
       </div>
@@ -1400,6 +1545,15 @@
         {#if view.type === "library"}
           <button class="icon-btn" onclick={() => openImportModal("playlist")} title="İçe Aktar / Yeni Liste">
             <Plus size={20} />
+          </button>
+        {/if}
+        {#if view.type !== "profile"}
+          <button class="avatar-mini-btn" onclick={openProfileView} title="Profil ve Dinleme Özeti">
+            {#if settings.profileAvatar}
+              <img src={settings.profileAvatar} alt="" class="avatar-mini-img" />
+            {:else}
+              <User size={16} />
+            {/if}
           </button>
         {/if}
         {#if view.type !== "settings"}
@@ -1549,6 +1703,28 @@
             </button>
           {/each}
         </div>
+
+        <div class="sidebar-divider"></div>
+
+        <button
+          class="sidebar-profile-btn"
+          class:active={view.type === "profile"}
+          class:collapsed={sidebarCollapsed}
+          onclick={openProfileView}
+          title="Profil ve Dinleme Özeti"
+        >
+          {#if settings.profileAvatar}
+            <img src={settings.profileAvatar} alt="" class="sp-avatar" />
+          {:else}
+            <div class="sp-avatar placeholder"><User size={16} /></div>
+          {/if}
+          {#if !sidebarCollapsed}
+            <div class="sp-meta">
+              <div class="truncate sp-name">{settings.profileName || "Profilim"}</div>
+              <div class="sp-sub">Dinleme Özeti</div>
+            </div>
+          {/if}
+        </button>
       </aside>
     {/if}
 
@@ -2624,6 +2800,134 @@
             </div>
           {/if}
         </div>
+      {:else if view.type === "profile"}
+        <div class="page ambient-top">
+          <div class="profile-hero">
+            <button class="profile-avatar-btn" onclick={() => avatarInputEl?.click()} title="Fotoğraf Değiştir">
+              {#if settings.profileAvatar}
+                <img src={settings.profileAvatar} alt="" class="profile-avatar-img" />
+              {:else}
+                <div class="profile-avatar-img placeholder"><User size={44} /></div>
+              {/if}
+              <span class="avatar-edit-badge">Değiştir</span>
+            </button>
+            <input
+              bind:this={avatarInputEl}
+              type="file"
+              accept="image/*"
+              style="display:none"
+              onchange={handleAvatarFile}
+            />
+            <div class="profile-hero-info">
+              <span class="hero-tag">PROFİL & DİNLEME ÖZETİ</span>
+              <input
+                type="text"
+                class="profile-name-input"
+                placeholder="Adını yaz..."
+                value={settings.profileName ?? ""}
+                onchange={(e) => saveSettingsNow({ ...settings, profileName: (e.target as HTMLInputElement).value.trim() })}
+              />
+              <p>{likedTracks.length} beğenilen • {playlists.length} çalma listesi</p>
+            </div>
+          </div>
+
+          <div class="mood-bar" style="margin-bottom:20px">
+            <button class="mood-chip" class:active={statsPeriod === "month"} onclick={() => loadStats("month")}>Bu Ay</button>
+            <button class="mood-chip" class:active={statsPeriod === "year"} onclick={() => loadStats("year")}>Bu Yıl</button>
+            <button class="mood-chip" class:active={statsPeriod === "all"} onclick={() => loadStats("all")}>Tüm Zamanlar</button>
+          </div>
+
+          {#if statsLoading}
+            <div class="muted-state">Özet hazırlanıyor...</div>
+          {:else if listeningStats}
+            <div class="stat-cards-grid">
+              <div class="stat-card">
+                <span class="stat-label">Toplam Dinleme</span>
+                <strong class="stat-val">{formatListenTime(listeningStats.totalSec)}</strong>
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">Dinlenen Şarkı</span>
+                <strong class="stat-val">{listeningStats.totalPlays}</strong>
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">Farklı Sanatçı</span>
+                <strong class="stat-val">{listeningStats.uniqueArtists}</strong>
+              </div>
+            </div>
+
+            {#if listeningStats.peakHour != null}
+              <div class="peak-hour-banner">
+                En çok dinlediğin zaman: <strong>{formatPeakHourLabel(listeningStats.peakHour)}</strong>
+              </div>
+            {/if}
+
+            {#if listeningStats.totalPlays === 0}
+              <div class="muted-state">
+                Bu dönem için henüz dinleme kaydın yok. Şarkı dinledikçe özetin burada otomatik oluşacak.
+              </div>
+            {:else}
+              {#if listeningStats.topArtists.length > 0}
+                <section class="shelf">
+                  <h2>En Çok Dinlediğin Sanatçılar</h2>
+                  <div class="stat-list">
+                    {#each listeningStats.topArtists as item, i}
+                      <button
+                        class="stat-row"
+                        onclick={() => openArtistFromTrack({ artist: item.artist, artistId: null })}
+                      >
+                        <span class="stat-rank">#{i + 1}</span>
+                        {#if item.thumbnail}
+                          <img src={item.thumbnail} alt="" class="stat-thumb round-art" loading="lazy" />
+                        {:else}
+                          <div class="stat-thumb round-art placeholder"><User size={16} /></div>
+                        {/if}
+                        <div class="stat-row-meta">
+                          <div class="truncate stat-row-title">{item.artist}</div>
+                          <div class="stat-row-sub">{item.playCount} dinleme • {formatListenTime(item.totalSec)}</div>
+                        </div>
+                        <ChevronRight size={16} />
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              {#if listeningStats.topTracks.length > 0}
+                <section class="shelf">
+                  <h2>En Çok Dinlediğin Şarkılar</h2>
+                  <div class="stat-list">
+                    {#each listeningStats.topTracks as item, i}
+                      <button
+                        class="stat-row"
+                        onclick={() =>
+                          playTrack({
+                            id: item.id,
+                            title: item.title,
+                            artist: item.artist,
+                            album: "",
+                            durationSec: 0,
+                            thumbnail: item.thumbnail,
+                          })}
+                      >
+                        <span class="stat-rank">#{i + 1}</span>
+                        {#if item.thumbnail}
+                          <img src={item.thumbnail} alt="" class="stat-thumb" loading="lazy" />
+                        {:else}
+                          <div class="stat-thumb placeholder"><Music size={16} /></div>
+                        {/if}
+                        <div class="stat-row-meta">
+                          <div class="truncate stat-row-title">{item.title}</div>
+                          <div class="truncate stat-row-sub">{item.artist} • {item.playCount} dinleme • {formatListenTime(item.totalSec)}</div>
+                        </div>
+                        <Play size={15} fill="currentColor" />
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+            {/if}
+          {/if}
+        </div>
       {:else if view.type === "settings"}
         <div class="page settings-page ambient-top">
           <h1 class="page-title">Ayarlar</h1>
@@ -2756,7 +3060,7 @@
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v4.0.0</div>
+                <div class="s-label">Chester Music v4.1.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
@@ -3951,4 +4255,73 @@
   .conn-help-toggle:hover { color: var(--accent); }
   .conn-manual-box { margin-top: 10px; display: flex; flex-direction: column; gap: 12px; text-align: left; }
   .qr-mini-wrap { text-align: center; padding-top: 4px; }
+
+  /* Local Profile & Listening Stats */
+  .avatar-mini-btn {
+    width: 34px; height: 34px; border-radius: 50%; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-muted);
+  }
+  .avatar-mini-img { width: 100%; height: 100%; object-fit: cover; }
+
+  .sidebar-profile-btn {
+    display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px;
+    border-radius: 10px; text-align: left; transition: background 0.12s;
+  }
+  .sidebar-profile-btn:hover, .sidebar-profile-btn.active { background: var(--surface-2); }
+  .sidebar-profile-btn.collapsed { justify-content: center; padding: 7px 0; }
+  .sp-avatar { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
+  .sp-avatar.placeholder { display: flex; align-items: center; justify-content: center; color: var(--accent); border: 1px solid var(--border-strong); }
+  .sp-meta { min-width: 0; }
+  .sp-name { font-size: 13px; font-weight: 600; }
+  .sp-sub { font-size: 11px; color: var(--text-subtle); }
+
+  .profile-hero { display: flex; align-items: center; gap: 20px; margin-bottom: 24px; flex-wrap: wrap; }
+  .profile-avatar-btn { position: relative; width: 104px; height: 104px; border-radius: 50%; overflow: hidden; flex-shrink: 0; border: 2px solid color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .profile-avatar-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .profile-avatar-img.placeholder { background: var(--surface-2); color: var(--accent); display: flex; align-items: center; justify-content: center; }
+  .avatar-edit-badge {
+    position: absolute; inset: auto 0 0 0; padding: 4px 0; font-size: 11px; font-weight: 600;
+    background: rgba(10, 11, 13, 0.78); color: var(--text); text-align: center;
+  }
+  .profile-hero-info { min-width: 0; flex: 1; }
+  .profile-name-input {
+    display: block; width: 100%; max-width: 340px; margin: 4px 0 6px;
+    font-size: 28px; font-weight: 800; letter-spacing: -0.02em;
+    background: transparent; border: none; border-bottom: 1px solid transparent; outline: none;
+  }
+  .profile-name-input:hover, .profile-name-input:focus { border-bottom-color: var(--accent); }
+  .profile-hero-info p { font-size: 13px; color: var(--text-muted); }
+
+  .stat-cards-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .stat-label { font-size: 12px; color: var(--text-muted); }
+  .stat-val { font-size: 24px; font-weight: 800; color: var(--accent); letter-spacing: -0.02em; }
+  .peak-hour-banner {
+    display: inline-block; padding: 8px 14px; border-radius: 99px; margin-bottom: 24px;
+    background: var(--surface); border: 1px solid var(--border); font-size: 13px; color: var(--text-muted);
+  }
+  .peak-hour-banner strong { color: var(--text); }
+
+  .stat-list { display: flex; flex-direction: column; gap: 6px; }
+  .stat-row {
+    display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 12px;
+    border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
+    text-align: left; color: var(--text); transition: background 0.12s;
+  }
+  .stat-row:hover { background: var(--surface-hover); }
+  .stat-rank { font-size: 13px; font-weight: 700; color: var(--accent); min-width: 28px; }
+  .stat-thumb { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
+  .stat-thumb.placeholder { display: flex; align-items: center; justify-content: center; color: var(--text-subtle); }
+  .stat-row-meta { min-width: 0; flex: 1; }
+  .stat-row-title { font-size: 14px; font-weight: 600; }
+  .stat-row-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+  .mobile-app .stat-cards-grid { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .mobile-app .stat-card { padding: 12px 10px; }
+  .mobile-app .stat-val { font-size: 17px; }
+  .mobile-app .profile-name-input { font-size: 22px; }
 </style>

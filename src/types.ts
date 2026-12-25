@@ -92,6 +92,8 @@ export interface AppSettings {
   eqPreset: string;
   eqBands: number[];
   deviceName?: string;
+  profileName?: string;
+  profileAvatar?: string;
 }
 
 export interface DeviceLinkInfo {
@@ -146,6 +148,33 @@ export interface ImportProgress {
   current: number;
   total: number;
   stage: string;
+}
+
+export interface ArtistStat {
+  artist: string;
+  playCount: number;
+  totalSec: number;
+  thumbnail: string;
+}
+
+export interface TrackStat {
+  id: string;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  playCount: number;
+  totalSec: number;
+}
+
+export interface ListeningStats {
+  period: "month" | "year" | "all" | string;
+  totalSec: number;
+  totalPlays: number;
+  uniqueArtists: number;
+  uniqueTracks: number;
+  peakHour?: number | null;
+  topArtists: ArtistStat[];
+  topTracks: TrackStat[];
 }
 
 export interface UpdateCheckResult {

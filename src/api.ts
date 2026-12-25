@@ -15,6 +15,8 @@ export const api = {
   getServerPort: () => invoke<number>("get_server_port"),
   searchMusic: (query: string) => invoke<SearchResults>("search_music", { query }),
   getHome: () => invoke<HomeSection[]>("get_home"),
+  getCharts: () => invoke<[Track[], HomeSection[]]>("get_charts"),
+  getNewReleases: () => invoke<HomeSection[]>("get_new_releases"),
   getRemotePlaylist: (playlistId: string) =>
     invoke<[string, string, Track[]]>("get_remote_playlist", { playlistId }),
   getRadioQueue: (videoId: string) => invoke<Track[]>("get_radio_queue", { videoId }),

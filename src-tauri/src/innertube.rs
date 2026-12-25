@@ -139,6 +139,57 @@ impl InnerTube {
         Ok(sections)
     }
 
+    pub async fn get_charts(&self, data_saver: bool) -> Result<(Vec<Track>, Vec<HomeSection>), String> {
+        let data = self
+            .post_ytm("browse", json!({ "browseId": "FEmusic_charts" }))
+            .await?;
+
+        let mut tracks = Vec::new();
+        Self::extract_tracks_recursive(&data, &mut tracks, data_saver);
+        let mut seen = std::collections::HashSet::new();
+        tracks.retain(|t| seen.insert(t.id.clone()));
+
+        let mut sections = Vec::new();
+        Self::extract_home_sections(&data, &mut sections, data_saver);
+
+        // If charts page had playlist links (like "Top 100 Songs Turkey") instead of inline tracks, load the first chart playlist
+        if tracks.len() < 10 {
+            if let Some(chart_pl) = sections
+                .iter()
+                .flat_map(|s| s.items.iter())
+                .find(|c| c.kind == "playlist")
+            {
+                if let Ok((_, _, pl_tracks)) = self.get_playlist(&chart_pl.id, data_saver).await {
+                    for t in pl_tracks {
+                        if seen.insert(t.id.clone()) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        tracks.truncate(50);
+        Ok((tracks, sections))
+    }
+
+    pub async fn get_new_releases(&self, data_saver: bool) -> Result<Vec<HomeSection>, String> {
+        let mut sections = Vec::new();
+        if let Ok(nr) = self
+            .post_ytm("browse", json!({ "browseId": "FEmusic_new_releases" }))
+            .await
+        {
+            Self::extract_home_sections(&nr, &mut sections, data_saver);
+        }
+        if let Ok(ex) = self
+            .post_ytm("browse", json!({ "browseId": "FEmusic_explore" }))
+            .await
+        {
+            Self::extract_home_sections(&ex, &mut sections, data_saver);
+        }
+        Ok(sections)
+    }
+
     pub async fn get_playlist(
         &self,
         playlist_id: &str,

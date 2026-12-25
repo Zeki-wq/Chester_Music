@@ -36,6 +36,8 @@
     Minimize2,
     RefreshCw,
     HardDriveDownload,
+    TrendingUp,
+    Sparkles,
   } from "lucide-svelte";
   import { api, formatBytes, formatTime, parseLrc } from "./api";
   import type {
@@ -52,6 +54,7 @@
 
   type View =
     | { type: "home" }
+    | { type: "discover" }
     | { type: "search" }
     | { type: "liked" }
     | { type: "downloads" }
@@ -59,6 +62,13 @@
     | { type: "settings" };
 
   let view = $state<View>({ type: "home" });
+  let discoverTab = $state<"top50" | "new" | "recommended">("top50");
+  let chartTracks = $state<Track[]>([]);
+  let chartSections = $state<HomeSection[]>([]);
+  let newReleaseSections = $state<HomeSection[]>([]);
+  let recommendedTracks = $state<Track[]>([]);
+  let discoverLoading = $state(false);
+  let discoverLoaded = $state(false);
   let sidebarCollapsed = $state(false);
   let rightPanel = $state<"none" | "queue" | "lyrics">("none");
   let nowPlayingExpanded = $state(false);
@@ -469,6 +479,31 @@
     }, 260);
   }
 
+  async function openDiscover(tab: "top50" | "new" | "recommended" = "top50") {
+    view = { type: "discover" };
+    discoverTab = tab;
+    if (discoverLoaded) return;
+    discoverLoading = true;
+    try {
+      const [chartsRes, newRes] = await Promise.all([
+        api.getCharts().catch(() => [[], []] as [Track[], HomeSection[]]),
+        api.getNewReleases().catch(() => [] as HomeSection[]),
+      ]);
+      chartTracks = chartsRes[0];
+      chartSections = chartsRes[1];
+      newReleaseSections = newRes;
+
+      // Personalized recommendations from most recent track or top chart track
+      const seedId = history[0]?.id || chartTracks[0]?.id;
+      if (seedId) {
+        recommendedTracks = await api.getRadioQueue(seedId).catch(() => []);
+      }
+      discoverLoaded = true;
+    } finally {
+      discoverLoading = false;
+    }
+  }
+
   function selectMood(mood: string) {
     activeMood = mood;
     if (mood === "Tümü") {
@@ -753,6 +788,10 @@
           <Home size={18} />
           {#if !sidebarCollapsed}<span>Ana Sayfa</span>{/if}
         </button>
+        <button class="nav-item" class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
+          <TrendingUp size={18} />
+          {#if !sidebarCollapsed}<span>Top 50 & Keşfet</span>{/if}
+        </button>
         <button class="nav-item" class:active={view.type === "liked"} onclick={() => (view = { type: "liked" })}>
           <Heart size={18} />
           {#if !sidebarCollapsed}<span>Beğenilenler</span><span class="count">{likedTracks.length}</span>{/if}
@@ -865,6 +904,200 @@
                 </div>
               </section>
             {/each}
+          {/if}
+        </div>
+      {:else if view.type === "discover"}
+        <div class="page ambient-top">
+          <div class="home-header">
+            <h1 class="greeting">Keşfet & Canlı Listeler</h1>
+            <div class="mood-bar">
+              <button class="mood-chip" class:active={discoverTab === "top50"} onclick={() => (discoverTab = "top50")}>
+                Haftanın Top 50
+              </button>
+              <button class="mood-chip" class:active={discoverTab === "new"} onclick={() => (discoverTab = "new")}>
+                Yeni Çıkanlar
+              </button>
+              <button class="mood-chip" class:active={discoverTab === "recommended"} onclick={() => (discoverTab = "recommended")}>
+                Sana Özel Önerilenler
+              </button>
+              <button
+                class="mood-chip"
+                onclick={() => {
+                  discoverLoaded = false;
+                  openDiscover(discoverTab);
+                }}
+              >
+                ↻ Yenile
+              </button>
+            </div>
+          </div>
+
+          {#if discoverLoading}
+            <div class="muted-state">Güncel listeler YouTube Music'ten çekiliyor...</div>
+          {:else if discoverTab === "top50"}
+            <div class="hero">
+              <div class="hero-art liked-hero"><TrendingUp size={48} /></div>
+              <div class="hero-info">
+                <span class="hero-tag">CANLI GÜNCEL LİSTE</span>
+                <h1>Haftanın Top 50</h1>
+                <p>{chartTracks.length} şarkı • YouTube Music üzerinden otomatik güncellenir</p>
+                {#if chartTracks.length > 0}
+                  <button class="primary-play" onclick={() => playTrack(chartTracks[0], chartTracks, 0)}>
+                    <Play size={18} fill="currentColor" /> Tümünü Çal
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="track-table">
+              <div class="track-head">
+                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+              </div>
+              {#each chartTracks as track, i}
+                <div
+                  class="track-row"
+                  class:playing={currentTrack?.id === track.id}
+                  role="button"
+                  tabindex="0"
+                  onclick={() => playTrack(track, chartTracks, i)}
+                  oncontextmenu={(e) => openContextMenu(e, track)}
+                >
+                  <span class="idx">{i + 1}</span>
+                  <div class="track-main">
+                    <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
+                    <div class="track-text">
+                      <div class="truncate row-title">{track.title}</div>
+                      <div class="truncate row-artist">{track.artist}</div>
+                    </div>
+                  </div>
+                  <span class="truncate row-album">{track.album || "—"}</span>
+                  <div class="row-actions">
+                    <button
+                      class="mini-act"
+                      class:done={downloadedSet.has(track.id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDownloadTrack(track);
+                      }}
+                    >
+                      {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                    </button>
+                    <button
+                      class="mini-act"
+                      class:liked={likedSet.has(track.id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        toggleLikeTrack(track);
+                      }}
+                    >
+                      <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
+                    </button>
+                    <span class="row-dur">{formatTime(track.durationSec)}</span>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
+                      <MoreHorizontal size={16} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else if discoverTab === "new"}
+            {#each newReleaseSections as section}
+              <section class="shelf">
+                <h2>{section.title}</h2>
+                <div class="card-row">
+                  {#each section.items as card}
+                    <div
+                      class="music-card"
+                      role="button"
+                      tabindex="0"
+                      onclick={() => openCard(card)}
+                      oncontextmenu={(e) =>
+                        card.kind === "track" &&
+                        openContextMenu(e, {
+                          id: card.id,
+                          title: card.title,
+                          artist: card.subtitle,
+                          album: "",
+                          durationSec: 0,
+                          thumbnail: card.thumbnail,
+                        })}
+                    >
+                      <div class="card-art-wrap">
+                        <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{card.title}</div>
+                      <div class="truncate card-sub">{card.subtitle}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/each}
+          {:else}
+            <div class="hero">
+              <div class="hero-art liked-hero"><Sparkles size={46} /></div>
+              <div class="hero-info">
+                <span class="hero-tag">SENİN İÇİN</span>
+                <h1>Sana Özel Önerilenler</h1>
+                <p>Son dinlediklerine göre canlı seçilen {recommendedTracks.length} şarkı</p>
+                {#if recommendedTracks.length > 0}
+                  <button class="primary-play" onclick={() => playTrack(recommendedTracks[0], recommendedTracks, 0)}>
+                    <Play size={18} fill="currentColor" /> Çal
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <div class="track-table">
+              <div class="track-head">
+                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+              </div>
+              {#each recommendedTracks as track, i}
+                <div
+                  class="track-row"
+                  class:playing={currentTrack?.id === track.id}
+                  role="button"
+                  tabindex="0"
+                  onclick={() => playTrack(track, recommendedTracks, i)}
+                  oncontextmenu={(e) => openContextMenu(e, track)}
+                >
+                  <span class="idx">{i + 1}</span>
+                  <div class="track-main">
+                    <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
+                    <div class="track-text">
+                      <div class="truncate row-title">{track.title}</div>
+                      <div class="truncate row-artist">{track.artist}</div>
+                    </div>
+                  </div>
+                  <span class="truncate row-album">{track.album || "—"}</span>
+                  <div class="row-actions">
+                    <button
+                      class="mini-act"
+                      class:done={downloadedSet.has(track.id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDownloadTrack(track);
+                      }}
+                    >
+                      {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                    </button>
+                    <button
+                      class="mini-act"
+                      class:liked={likedSet.has(track.id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        toggleLikeTrack(track);
+                      }}
+                    >
+                      <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
+                    </button>
+                    <span class="row-dur">{formatTime(track.durationSec)}</span>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
+                      <MoreHorizontal size={16} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
           {/if}
         </div>
       {:else if view.type === "search"}
@@ -1308,7 +1541,7 @@
             <h3>Güncelleme Yöneticisi</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Mevcut Sürüm: Chester Music v3.1.1</div>
+                <div class="s-label">Mevcut Sürüm: Chester Music v3.2.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}

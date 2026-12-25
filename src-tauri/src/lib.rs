@@ -50,6 +50,18 @@ async fn get_home(state: State<'_, AppState>) -> Result<Vec<HomeSection>, String
 }
 
 #[tauri::command]
+async fn get_charts(state: State<'_, AppState>) -> Result<(Vec<Track>, Vec<HomeSection>), String> {
+    let settings = state.db.get_settings();
+    state.yt.get_charts(settings.data_saver).await
+}
+
+#[tauri::command]
+async fn get_new_releases(state: State<'_, AppState>) -> Result<Vec<HomeSection>, String> {
+    let settings = state.db.get_settings();
+    state.yt.get_new_releases(settings.data_saver).await
+}
+
+#[tauri::command]
 async fn get_remote_playlist(
     state: State<'_, AppState>,
     playlist_id: String,
@@ -432,6 +444,8 @@ pub fn run() {
             get_server_port,
             search_music,
             get_home,
+            get_charts,
+            get_new_releases,
             get_remote_playlist,
             get_radio_queue,
             get_lyrics,

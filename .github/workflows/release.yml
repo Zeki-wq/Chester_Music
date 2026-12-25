@@ -98,7 +98,16 @@ jobs:
         run: |
           npx tauri android init --ci
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          python3 -c '
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          if "usesCleartextTraffic" in s:
+              import re
+              s = re.sub(r"android:usesCleartextTraffic=\"[^\"]*\"", "android:usesCleartextTraffic=\"true\"", s)
+          else:
+              s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
+          open(p, "w").write(s)
+          '
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
 
       - name: Build Android APK (aarch64 + armv7)
@@ -172,7 +181,14 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" || true
           fi
           PBX="src-tauri/gen/apple/chester-music.xcodeproj/project.pbxproj"
-          sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; CODE_SIGN_IDENTITY = "";/g' "$PBX"
+          python3 -c '
+          p = "src-tauri/gen/apple/chester-music.xcodeproj/project.pbxproj"
+          s = open(p).read()
+          s = s.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Manual;")
+          s = s.replace("ProvisioningStyle = Automatic;", "ProvisioningStyle = Manual;")
+          s = s.replace("buildSettings = {", "buildSettings = {\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";")
+          open(p, "w").write(s)
+          '
 
       - name: Build Unsigned iOS App via Tauri CLI & Package Sideload IPA
         run: |

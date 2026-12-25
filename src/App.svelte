@@ -117,6 +117,8 @@
 
   let discoverTab = $state<"top50" | "new" | "recommended">("top50");
   let searchTab = $state<"all" | "songs" | "artists" | "albums" | "playlists">("all");
+  let libraryFilter = $state<"all" | "playlists" | "liked" | "downloads">("all");
+  let recentSearches = $state<string[]>([]);
   let chartTracks = $state<Track[]>([]);
   let newReleaseSections = $state<HomeSection[]>([]);
   let recommendedTracks = $state<Track[]>([]);
@@ -595,7 +597,28 @@
     }
   }
 
-  function onSearchInput() {
+  function saveRecentSearch(q: string) {
+    const clean = q.trim();
+    if (clean.length < 2) return;
+    recentSearches = [clean, ...recentSearches.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+    try {
+      localStorage.setItem("chester_recent_searches", JSON.stringify(recentSearches));
+    } catch {}
+  }
+
+  function removeRecentSearch(q: string) {
+    recentSearches = recentSearches.filter((x) => x !== q);
+    try {
+      localStorage.setItem("chester_recent_searches", JSON.stringify(recentSearches));
+    } catch {}
+  }
+
+  function runSearch(q: string) {
+    searchQuery = q;
+    onSearchInput(true);
+  }
+
+  function onSearchInput(immediate = false) {
     if (searchTimer) clearTimeout(searchTimer);
     if (!searchQuery.trim()) {
       searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
@@ -603,16 +626,20 @@
     }
     if (view.type !== "search") navigate({ type: "search" });
     searchTab = "all";
+    const delay = immediate ? 0 : 280;
     searchTimer = setTimeout(async () => {
       searchLoading = true;
       try {
         searchRes = await api.searchMusic(searchQuery);
+        if (searchRes.tracks.length > 0 || searchRes.artists.length > 0) {
+          saveRecentSearch(searchQuery);
+        }
       } catch {
         searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
       } finally {
         searchLoading = false;
       }
-    }, 260);
+    }, delay);
   }
 
   async function openArtistById(artistId: string, fallbackName = "Sanatçı") {
@@ -861,6 +888,11 @@
     });
 
     try {
+      const savedRecent = localStorage.getItem("chester_recent_searches");
+      if (savedRecent) recentSearches = JSON.parse(savedRecent);
+    } catch {}
+
+    try {
       platform = await api.getPlatform();
     } catch {
       platform = /Android|iPhone|iPad/i.test(navigator.userAgent) ? "android" : "windows";
@@ -956,57 +988,93 @@
 ></audio>
 
 <div class="shell" class:mobile-app={isMobile}>
-  <!-- TOP BAR -->
-  <header class="topbar" data-tauri-drag-region>
-    <div class="topbar-left">
-      {#if !isMobile}
+  <!-- TOP BAR (Desktop vs Native Mobile Header) -->
+  {#if isMobile}
+    <header class="mobile-header">
+      <div class="mh-left">
+        {#if view.type === "home" || view.type === "search" || view.type === "library"}
+          <img src="/logo.png" alt="Chester" class="brand-logo" />
+          <span class="mh-title">
+            {view.type === "home" ? getGreeting() : view.type === "search" ? "Ara" : "Kitaplığın"}
+          </span>
+        {:else}
+          <button class="icon-btn" onclick={goBack} title="Geri">
+            <ChevronLeft size={22} />
+          </button>
+          <span class="mh-title truncate">
+            {view.type === "artist"
+              ? view.name
+              : view.type === "playlist"
+                ? view.name
+                : view.type === "liked"
+                  ? "Beğenilenler"
+                  : view.type === "downloads"
+                    ? "İndirilenler"
+                    : view.type === "discover"
+                      ? "Listeler & Keşfet"
+                      : "Ayarlar"}
+          </span>
+        {/if}
+      </div>
+      <div class="mh-right">
+        {#if view.type === "library"}
+          <button class="icon-btn" onclick={() => (showImportModal = true)} title="Yeni Liste / İçe Aktar">
+            <Plus size={20} />
+          </button>
+        {/if}
+        {#if view.type !== "settings"}
+          <button class="icon-btn" onclick={() => navigate({ type: "settings" })} title="Ayarlar">
+            <Settings size={20} />
+          </button>
+        {/if}
+      </div>
+    </header>
+  {:else}
+    <header class="topbar" data-tauri-drag-region>
+      <div class="topbar-left">
         <button class="icon-btn" onclick={() => (sidebarCollapsed = !sidebarCollapsed)} title="Kenar Çubuğu">
           {#if sidebarCollapsed}<PanelLeftOpen size={18} />{:else}<PanelLeftClose size={18} />{/if}
         </button>
-      {/if}
-      <button class="icon-btn" onclick={goBack} disabled={navBack.length === 0} title="Geri">
-        <ChevronLeft size={18} />
-      </button>
-      {#if !isMobile}
+        <button class="icon-btn" onclick={goBack} disabled={navBack.length === 0} title="Geri">
+          <ChevronLeft size={18} />
+        </button>
         <button class="icon-btn" onclick={goForward} disabled={navForward.length === 0} title="İleri">
           <ChevronRight size={18} />
         </button>
         <button class="icon-btn" class:active={view.type === "home"} onclick={() => navigate({ type: "home" })} title="Ana Sayfa">
           <Home size={18} />
         </button>
-      {/if}
-    </div>
+      </div>
 
-    <div class="search-wrap">
-      <Search size={16} />
-      <input
-        bind:this={searchInputEl}
-        type="text"
-        placeholder={isMobile ? "Şarkı, sanatçı, albüm ara..." : "Şarkı, sanatçı veya albüm ara... (Ctrl+F)"}
-        bind:value={searchQuery}
-        oninput={onSearchInput}
-        onkeydown={(e) => e.key === "Enter" && onSearchInput()}
-      />
-      {#if searchQuery}
-        <button
-          class="clear-btn"
-          onclick={() => {
-            searchQuery = "";
-            searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
-          }}
-        >
-          <X size={14} />
-        </button>
-      {/if}
-    </div>
+      <div class="search-wrap">
+        <Search size={16} />
+        <input
+          bind:this={searchInputEl}
+          type="text"
+          placeholder="Şarkı, sanatçı veya albüm ara... (Ctrl+F)"
+          bind:value={searchQuery}
+          oninput={() => onSearchInput(false)}
+          onkeydown={(e) => e.key === "Enter" && onSearchInput(true)}
+        />
+        {#if searchQuery}
+          <button
+            class="clear-btn"
+            onclick={() => {
+              searchQuery = "";
+              searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
+            }}
+          >
+            <X size={14} />
+          </button>
+        {/if}
+      </div>
 
-    <div class="topbar-right">
-      {#if updateInfo?.hasUpdate && !isMobile}
-        <button class="update-pill" onclick={handleInstallUpdate} disabled={installingUpdate}>
-          <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion}`}
-        </button>
-      {/if}
-      {#if !isMobile}
+      <div class="topbar-right">
+        {#if updateInfo?.hasUpdate}
+          <button class="update-pill" onclick={handleInstallUpdate} disabled={installingUpdate}>
+            <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion}`}
+          </button>
+        {/if}
         <button class="icon-btn" onclick={openDeviceModal} title="Mobil Kumanda (QR)">
           <Smartphone size={18} />
         </button>
@@ -1018,9 +1086,9 @@
           <button class="win-btn" onclick={() => handleWindowAction("max")} title="Büyüt"><Square size={12} /></button>
           <button class="win-btn close" onclick={() => handleWindowAction("close")} title="Kapat"><X size={15} /></button>
         </div>
-      {/if}
-    </div>
-  </header>
+      </div>
+    </header>
+  {/if}
 
   <!-- BODY -->
   <div class="body-grid">
@@ -1039,9 +1107,9 @@
             <Home size={18} />
             {#if !sidebarCollapsed}<span>Ana Sayfa</span>{/if}
           </button>
-          <button class="nav-item" class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
-            <TrendingUp size={18} />
-            {#if !sidebarCollapsed}<span>Top 50 & Keşfet</span>{/if}
+          <button class="nav-item" class:active={view.type === "search"} onclick={() => navigate({ type: "search" })}>
+            <Search size={18} />
+            {#if !sidebarCollapsed}<span>Ara & Keşfet</span>{/if}
           </button>
           <button class="nav-item" class:active={view.type === "liked"} onclick={() => navigate({ type: "liked" })}>
             <Heart size={18} />
@@ -1092,7 +1160,7 @@
       {#if view.type === "home"}
         <div class="page ambient-top">
           <div class="home-header">
-            <h1 class="greeting">{getGreeting()}</h1>
+            {#if !isMobile}<h1 class="greeting">{getGreeting()}</h1>{/if}
             <div class="mood-bar">
               {#each MOODS as m}
                 <button class="mood-chip" class:active={activeMood === m.id} onclick={() => selectMood(m.id)}>
@@ -1338,55 +1406,63 @@
           {/if}
         </div>
       {:else if view.type === "library"}
-        <!-- MOBILE LIBRARY HUB -->
+        <!-- CLEAN MOBILE LIBRARY HUB (All playlists, liked & downloads inside Library!) -->
         <div class="page ambient-top">
-          <div class="shelf-head">
-            <h1 class="page-title" style="margin-bottom:0">Kitaplık</h1>
-            <button class="primary-play small-btn" onclick={() => (showImportModal = true)}>
-              <Plus size={16} /> Ekle / İçe Aktar
+          <div class="mood-bar" style="margin-bottom:16px">
+            <button class="mood-chip" class:active={libraryFilter === "all"} onclick={() => (libraryFilter = "all")}>Tümü</button>
+            <button class="mood-chip" class:active={libraryFilter === "playlists"} onclick={() => (libraryFilter = "playlists")}>
+              Listeler ({playlists.length})
+            </button>
+            <button class="mood-chip" class:active={libraryFilter === "liked"} onclick={() => (libraryFilter = "liked")}>
+              Beğenilenler ({likedTracks.length})
+            </button>
+            <button class="mood-chip" class:active={libraryFilter === "downloads"} onclick={() => (libraryFilter = "downloads")}>
+              İndirilenler ({downloads.length})
             </button>
           </div>
 
-          <div class="quick-grid" style="margin-top:16px">
-            <button class="quick-card" onclick={() => navigate({ type: "liked" })}>
-              <div class="quick-img liked-hero"><Heart size={22} fill="currentColor" /></div>
-              <div class="quick-text">
-                <div class="quick-title">Beğenilen Şarkılar</div>
-                <div class="quick-sub">{likedTracks.length} şarkı</div>
+          {#if libraryFilter === "all" || libraryFilter === "liked"}
+            <button class="lib-row-item" onclick={() => navigate({ type: "liked" })}>
+              <div class="lib-row-thumb liked-hero"><Heart size={22} fill="currentColor" /></div>
+              <div class="lib-row-meta">
+                <div class="lib-row-title">Beğenilen Şarkılar</div>
+                <div class="lib-row-sub">Çalma listesi • {likedTracks.length} şarkı</div>
               </div>
             </button>
-            <button class="quick-card" onclick={() => navigate({ type: "downloads" })}>
-              <div class="quick-img liked-hero"><HardDriveDownload size={22} /></div>
-              <div class="quick-text">
-                <div class="quick-title">İndirilenler</div>
-                <div class="quick-sub">{downloads.length} şarkı • {formatBytes(totalDownloadBytes)}</div>
-              </div>
-            </button>
-          </div>
+          {/if}
 
-          <section class="shelf">
-            <h2>Çalma Listelerin ({playlists.length})</h2>
-            {#if playlists.length === 0}
-              <div class="muted-state">Henüz çalma listen yok. Yukarıdan yeni liste oluştur veya YouTube / Spotify linki aktar.</div>
-            {:else}
-              <div class="card-row">
-                {#each playlists as pl}
-                  <div class="music-card" role="button" tabindex="0" onclick={() => openPlaylist(pl)}>
-                    <div class="card-art-wrap">
-                      {#if pl.thumbnail}
-                        <img src={pl.thumbnail} alt="" class="card-art" loading="lazy" />
-                      {:else}
-                        <div class="card-art liked-hero"><Music size={34} /></div>
-                      {/if}
-                      <div class="card-play"><Play size={18} fill="currentColor" /></div>
-                    </div>
-                    <div class="truncate card-title">{pl.name}</div>
-                    <div class="truncate card-sub">{pl.trackCount} şarkı</div>
-                  </div>
-                {/each}
+          {#if libraryFilter === "all" || libraryFilter === "downloads"}
+            <button class="lib-row-item" onclick={() => navigate({ type: "downloads" })}>
+              <div class="lib-row-thumb liked-hero"><HardDriveDownload size={22} /></div>
+              <div class="lib-row-meta">
+                <div class="lib-row-title">İndirilenler</div>
+                <div class="lib-row-sub">Çevrimdışı • {downloads.length} şarkı • {formatBytes(totalDownloadBytes)}</div>
               </div>
-            {/if}
-          </section>
+            </button>
+          {/if}
+
+          {#if libraryFilter === "all" || libraryFilter === "playlists"}
+            {#each playlists as pl}
+              <button class="lib-row-item" onclick={() => openPlaylist(pl)}>
+                {#if pl.thumbnail}
+                  <img src={pl.thumbnail} alt="" class="lib-row-thumb" loading="lazy" />
+                {:else}
+                  <div class="lib-row-thumb liked-hero"><Music size={20} /></div>
+                {/if}
+                <div class="lib-row-meta">
+                  <div class="truncate lib-row-title">{pl.name}</div>
+                  <div class="lib-row-sub">Çalma listesi • {pl.trackCount} şarkı</div>
+                </div>
+              </button>
+            {/each}
+            <button class="lib-row-item add-lib-row" onclick={() => (showImportModal = true)}>
+              <div class="lib-row-thumb add-thumb"><Plus size={22} /></div>
+              <div class="lib-row-meta">
+                <div class="lib-row-title">Yeni liste oluştur veya içe aktar</div>
+                <div class="lib-row-sub">YouTube veya Spotify çalma listesi linkiyle aktar</div>
+              </div>
+            </button>
+          {/if}
         </div>
       {:else if view.type === "artist"}
         <!-- SPOTIFY-STYLE ARTIST PROFILE -->
@@ -1662,32 +1738,130 @@
           {/if}
         </div>
       {:else if view.type === "search"}
-        <!-- SPOTIFY-GRADE SEARCH RESULTS -->
+        <!-- SPOTIFY-GRADE SEARCH & BROWSE HUB (PC + Mobile) -->
         <div class="page ambient-top">
-          <div class="home-header">
-            <h1 class="page-title" style="margin-bottom:0">Arama: {searchQuery}</h1>
-            <div class="mood-bar">
-              <button class="mood-chip" class:active={searchTab === "all"} onclick={() => (searchTab = "all")}>Tümü</button>
-              <button class="mood-chip" class:active={searchTab === "songs"} onclick={() => (searchTab = "songs")}>
-                Şarkılar ({searchRes.tracks.length})
+          <div class="search-hub-box">
+            <Search size={18} />
+            <input
+              type="text"
+              placeholder="Ne dinlemek istiyorsun? Şarkı, sanatçı, albüm..."
+              bind:value={searchQuery}
+              oninput={() => onSearchInput(false)}
+              onkeydown={(e) => e.key === "Enter" && onSearchInput(true)}
+            />
+            {#if searchQuery}
+              <button
+                class="clear-btn"
+                onclick={() => {
+                  searchQuery = "";
+                  searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
+                }}
+              >
+                <X size={16} />
               </button>
-              <button class="mood-chip" class:active={searchTab === "artists"} onclick={() => (searchTab = "artists")}>
-                Sanatçılar ({searchRes.artists.length})
-              </button>
-              <button class="mood-chip" class:active={searchTab === "albums"} onclick={() => (searchTab = "albums")}>
-                Albümler ({searchRes.albums.length})
-              </button>
-              <button class="mood-chip" class:active={searchTab === "playlists"} onclick={() => (searchTab = "playlists")}>
-                Listeler ({searchRes.playlists.length})
-              </button>
-            </div>
+            {/if}
           </div>
 
-          {#if searchLoading}
-            <div class="muted-state">Aranıyor...</div>
-          {:else if searchRes.tracks.length === 0 && searchRes.artists.length === 0 && searchRes.albums.length === 0}
-            <div class="muted-state">Sonuç bulunamadı.</div>
+          {#if !searchQuery.trim()}
+            <!-- EMPTY SEARCH STATE: Recent Searches + Featured Charts + Browse All Genres + Recommendations -->
+            {#if recentSearches.length > 0}
+              <section class="shelf">
+                <h2>Son Aramalar</h2>
+                <div class="recent-chips">
+                  {#each recentSearches as rq}
+                    <div class="recent-chip">
+                      <button class="rc-text" onclick={() => runSearch(rq)}>{rq}</button>
+                      <button class="rc-del" onclick={() => removeRecentSearch(rq)}><X size={13} /></button>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            <section class="shelf">
+              <h2>Listeler ve Yeni Çıkanlar</h2>
+              <div class="featured-browse-grid">
+                <button class="featured-tile" style="--tile-tint: #C9A227" onclick={() => openDiscover("top50")}>
+                  <TrendingUp size={24} />
+                  <div>
+                    <div class="ft-title">Haftanın Top 50'si</div>
+                    <div class="ft-sub">En çok dinlenen güncel şarkılar</div>
+                  </div>
+                </button>
+                <button class="featured-tile" style="--tile-tint: #10B981" onclick={() => openDiscover("new")}>
+                  <Sparkles size={24} />
+                  <div>
+                    <div class="ft-title">Yeni Çıkanlar</div>
+                    <div class="ft-sub">Yeni albümler ve tekliler</div>
+                  </div>
+                </button>
+              </div>
+            </section>
+
+            <section class="shelf">
+              <h2>Hepsine Göz At</h2>
+              <div class="mood-tiles">
+                {#each MOODS.filter((m) => m.id !== "Tümü") as m}
+                  <button class="mood-tile" style="--tile-tint: {m.tint}" onclick={() => selectMood(m.id)}>
+                    <span class="tile-bar"></span>
+                    <div class="tile-body">
+                      <div class="tile-title">{m.label}</div>
+                      <div class="truncate tile-desc">{m.desc}</div>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            </section>
+
+            {#if homeRecommended.length > 0}
+              <section class="shelf">
+                <h2>Senin İçin Önerilenler</h2>
+                <div class="card-row">
+                  {#each homeRecommended as track, i}
+                    <div
+                      class="music-card"
+                      role="button"
+                      tabindex="0"
+                      onclick={() => playTrack(track, homeRecommended, i)}
+                      oncontextmenu={(e) => openContextMenu(e, track)}
+                    >
+                      <div class="card-art-wrap">
+                        <img src={track.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{track.title}</div>
+                      <button class="truncate card-sub artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
           {:else}
+            <div class="home-header">
+              <div class="mood-bar">
+                <button class="mood-chip" class:active={searchTab === "all"} onclick={() => (searchTab = "all")}>Tümü</button>
+                <button class="mood-chip" class:active={searchTab === "songs"} onclick={() => (searchTab = "songs")}>
+                  Şarkılar ({searchRes.tracks.length})
+                </button>
+                <button class="mood-chip" class:active={searchTab === "artists"} onclick={() => (searchTab = "artists")}>
+                  Sanatçılar ({searchRes.artists.length})
+                </button>
+                <button class="mood-chip" class:active={searchTab === "albums"} onclick={() => (searchTab = "albums")}>
+                  Albümler ({searchRes.albums.length})
+                </button>
+                <button class="mood-chip" class:active={searchTab === "playlists"} onclick={() => (searchTab = "playlists")}>
+                  Listeler ({searchRes.playlists.length})
+                </button>
+              </div>
+            </div>
+
+            {#if searchLoading}
+              <div class="muted-state">Aranıyor...</div>
+            {:else if searchRes.tracks.length === 0 && searchRes.artists.length === 0 && searchRes.albums.length === 0}
+              <div class="muted-state">Sonuç bulunamadı.</div>
+            {:else}
             {#if searchTab === "all" && (searchRes.topArtist || searchRes.topTrack)}
               <div class="top-res-grid">
                 {#if searchRes.topArtist}
@@ -1806,6 +1980,7 @@
                 </div>
               </section>
             {/if}
+          {/if}
           {/if}
         </div>
       {:else if view.type === "liked"}
@@ -2247,6 +2422,9 @@
       }
     }}
   >
+    {#if isMobile && currentTrack && duration > 0}
+      <div class="mini-progress" style="width: {Math.min(100, (currentTime / duration) * 100)}%"></div>
+    {/if}
     <div class="pb-left">
       {#if currentTrack}
         <button
@@ -2371,23 +2549,17 @@
     </div>
   </footer>
 
-  <!-- MOBILE BOTTOM NAV (Android & iOS) -->
+  <!-- MOBILE BOTTOM NAV (Clean 3-tab Spotify Standard: Ana Sayfa / Ara / Kitaplığın) -->
   {#if isMobile}
     <nav class="mobile-nav">
       <button class:active={view.type === "home"} onclick={() => navigate({ type: "home" })}>
-        <Home size={20} /><span>Ana Sayfa</span>
+        <Home size={22} /><span>Ana Sayfa</span>
       </button>
-      <button class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
-        <TrendingUp size={20} /><span>Top 50</span>
+      <button class:active={view.type === "search" || view.type === "discover"} onclick={() => navigate({ type: "search" })}>
+        <Search size={22} /><span>Ara</span>
       </button>
-      <button class:active={view.type === "library" || view.type === "liked" || view.type === "playlist"} onclick={() => navigate({ type: "library" })}>
-        <Library size={20} /><span>Kitaplık</span>
-      </button>
-      <button class:active={view.type === "downloads"} onclick={() => navigate({ type: "downloads" })}>
-        <HardDriveDownload size={20} /><span>İndirilen</span>
-      </button>
-      <button class:active={view.type === "settings"} onclick={() => navigate({ type: "settings" })}>
-        <Settings size={20} /><span>Ayarlar</span>
+      <button class:active={view.type === "library" || view.type === "liked" || view.type === "downloads" || view.type === "playlist"} onclick={() => navigate({ type: "library" })}>
+        <Library size={22} /><span>Kitaplığın</span>
       </button>
     </nav>
   {/if}
@@ -2880,14 +3052,60 @@
   .muted-state { color: var(--text-muted); padding: 24px 0; font-size: 14px; }
   .toast { position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); background: var(--surface-2); border: 1px solid var(--accent); color: var(--text); padding: 9px 18px; border-radius: 99px; font-size: 13px; z-index: 1200; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); white-space: nowrap; }
 
-  .mobile-nav {
-    display: grid; grid-template-columns: repeat(5, 1fr); background: var(--surface);
-    border-top: 1px solid var(--border); padding: 6px 4px calc(8px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
+  .mobile-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+    background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
   }
-  .mobile-nav button { display: flex; flex-direction: column; align-items: center; gap: 3px; color: var(--text-muted); font-size: 10.5px; padding: 4px 0; }
-  .mobile-nav button.active { color: var(--accent); }
+  .mh-left, .mh-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .mh-title { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
 
-  .mobile-app .topbar { padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px; height: auto; }
+  .search-hub-box {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 0 14px; height: 46px; margin-bottom: 22px; color: var(--text-muted);
+  }
+  .search-hub-box:focus-within { border-color: var(--accent); color: var(--text); }
+  .search-hub-box input { flex: 1; background: transparent; border: none; outline: none; font-size: 15px; color: var(--text); min-width: 0; }
+
+  .recent-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .recent-chip { display: inline-flex; align-items: center; background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; }
+  .rc-text { padding: 6px 10px 6px 14px; font-size: 13px; color: var(--text); }
+  .rc-del { padding: 6px 10px 6px 4px; color: var(--text-subtle); display: flex; }
+  .rc-del:hover { color: var(--text); }
+
+  .featured-browse-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .featured-tile {
+    display: flex; align-items: center; gap: 14px; padding: 16px 18px; border-radius: 12px;
+    background: linear-gradient(125deg, color-mix(in srgb, var(--tile-tint) 24%, var(--surface)), var(--surface));
+    border: 1px solid var(--border); text-align: left; color: var(--text);
+  }
+  .featured-tile:hover { border-color: var(--tile-tint); }
+  .ft-title { font-weight: 700; font-size: 15px; }
+  .ft-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+  .lib-row-item {
+    display: flex; align-items: center; gap: 14px; width: 100%; padding: 8px 6px;
+    border-radius: 10px; text-align: left; margin-bottom: 4px;
+  }
+  .lib-row-item:hover { background: var(--surface-2); }
+  .lib-row-thumb { width: 56px; height: 56px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+  .add-thumb { background: var(--surface-2); border: 1px dashed var(--border); display: flex; align-items: center; justify-content: center; color: var(--accent); }
+  .lib-row-meta { min-width: 0; flex: 1; }
+  .lib-row-title { font-weight: 600; font-size: 15px; }
+  .lib-row-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
+
+  .mini-progress {
+    position: absolute; top: 0; left: 0; height: 2px; background: var(--accent); pointer-events: none;
+  }
+
+  .mobile-nav {
+    display: grid; grid-template-columns: repeat(3, 1fr); background: var(--surface);
+    border-top: 1px solid var(--border); padding: 8px 4px calc(10px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
+  }
+  .mobile-nav button { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--text-muted); font-size: 11px; font-weight: 500; padding: 2px 0; }
+  .mobile-nav button.active { color: var(--accent); font-weight: 700; }
+
   .mobile-app .page { padding: 14px 14px 28px; }
   .mobile-app .greeting, .mobile-app .page-title { font-size: 22px; }
   .mobile-app .hero { flex-direction: column; align-items: flex-start; gap: 12px; }
@@ -2896,11 +3114,14 @@
   .mobile-app .card-row { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
   .mobile-app .track-head, .mobile-app .track-row { grid-template-columns: 26px 1fr 110px; gap: 8px; padding: 8px 6px; }
   .mobile-app .track-head span:nth-child(3), .mobile-app .row-album { display: none; }
-  .mobile-app .player-bar { height: auto; padding: 8px 12px; grid-template-columns: 1fr auto; gap: 8px; }
+  .mobile-app .player-bar {
+    position: relative; height: auto; padding: 9px 12px; grid-template-columns: 1fr auto; gap: 8px;
+    border-radius: 12px 12px 0 0;
+  }
   .mobile-app .pb-right, .mobile-app .progress-row { display: none; }
   .mobile-app .pb-center { align-items: flex-end; }
   .np-overlay.mobile-np { inset: 0; padding: calc(14px + env(safe-area-inset-top, 0px)) 18px calc(20px + env(safe-area-inset-bottom, 0px)); }
   .np-overlay.mobile-np .np-grid { grid-template-columns: 1fr; gap: 16px; }
   .np-overlay.mobile-np .np-art { width: 240px; height: 240px; }
-  .toast.mobile-toast { bottom: 140px; }
+  .toast.mobile-toast { bottom: 142px; }
 </style>

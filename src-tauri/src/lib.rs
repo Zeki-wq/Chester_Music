@@ -9,8 +9,8 @@ use db::Database;
 use discord::{DiscordCmd, DiscordRpc};
 use innertube::InnerTube;
 use models::{
-    AppSettings, DeviceLinkInfo, DownloadedTrack, HomeSection, LyricsResult, PlayerState, Playlist,
-    SearchResults, Track, UpdateCheckResult,
+    AppSettings, ArtistProfile, DeviceLinkInfo, DownloadedTrack, HomeSection, LyricsResult,
+    PlayerState, Playlist, RemoteCollection, SearchResults, Track, UpdateCheckResult,
 };
 use server::LocalServerState;
 use std::sync::Arc;
@@ -62,6 +62,50 @@ async fn get_charts(state: State<'_, AppState>) -> Result<(Vec<Track>, Vec<HomeS
 async fn get_new_releases(state: State<'_, AppState>) -> Result<Vec<HomeSection>, String> {
     let settings = state.db.get_settings();
     state.yt.get_new_releases(settings.data_saver).await
+}
+
+#[tauri::command]
+fn get_platform() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "ios"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+}
+
+#[tauri::command]
+async fn get_artist(state: State<'_, AppState>, artist_id: String) -> Result<ArtistProfile, String> {
+    let settings = state.db.get_settings();
+    state.yt.get_artist(&artist_id, settings.data_saver).await
+}
+
+#[tauri::command]
+async fn find_artist_id(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    state.yt.find_artist_id_by_name(&name).await
+}
+
+#[tauri::command]
+async fn get_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<RemoteCollection, String> {
+    let settings = state.db.get_settings();
+    state.yt.get_collection(&collection_id, settings.data_saver).await
 }
 
 #[tauri::command]
@@ -331,9 +375,9 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
     let resp = state
         .yt
         .http_client()
-        .get("https://api.github.com/repos/Zeki-wq/Ollie--musicplayer/releases/latest")
+        .get("https://api.github.com/repos/Zeki-wq/Chester_Music/releases/latest")
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "ChesterMusic/3.1")
+        .header("User-Agent", "ChesterMusic/3.7")
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -355,21 +399,35 @@ async fn check_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, 
     let release_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/Zeki-wq/Ollie--musicplayer/releases")
+        .unwrap_or("https://github.com/Zeki-wq/Chester_Music/releases")
         .to_string();
     let notes = val
         .get("body")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    let wanted_ext = if cfg!(target_os = "android") {
+        ".apk"
+    } else if cfg!(target_os = "windows") {
+        ".exe"
+    } else if cfg!(target_os = "linux") {
+        ".AppImage"
+    } else {
+        ".ipa"
+    };
+
     let download_url = val
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|arr| {
             arr.iter().find_map(|asset| {
                 let name = asset.get("name")?.as_str()?;
-                if name.ends_with(".exe") {
-                    asset.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                if name.ends_with(wanted_ext) {
+                    asset
+                        .get("browser_download_url")?
+                        .as_str()
+                        .map(|s| s.to_string())
                 } else {
                     None
                 }
@@ -499,10 +557,14 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             get_server_port,
+            get_platform,
             search_music,
             get_home,
             get_charts,
             get_new_releases,
+            get_artist,
+            find_artist_id,
+            get_collection,
             get_remote_playlist,
             get_radio_queue,
             get_lyrics,

@@ -5,6 +5,8 @@ export interface Track {
   album: string;
   durationSec: number;
   thumbnail: string;
+  artistId?: string | null;
+  albumId?: string | null;
 }
 
 export interface DownloadedTrack {
@@ -29,7 +31,7 @@ export interface HomeCard {
   title: string;
   subtitle: string;
   thumbnail: string;
-  kind: "track" | "playlist" | "album" | string;
+  kind: "track" | "playlist" | "album" | "artist" | string;
 }
 
 export interface HomeSection {
@@ -38,8 +40,36 @@ export interface HomeSection {
 }
 
 export interface SearchResults {
+  topTrack?: Track | null;
+  topArtist?: HomeCard | null;
   tracks: Track[];
+  artists: HomeCard[];
+  albums: HomeCard[];
   playlists: HomeCard[];
+}
+
+export interface ArtistProfile {
+  id: string;
+  name: string;
+  description: string;
+  subscribers: string;
+  thumbnail: string;
+  topTracks: Track[];
+  albums: HomeCard[];
+  singles: HomeCard[];
+  relatedArtists: HomeCard[];
+}
+
+export interface RemoteCollection {
+  id: string;
+  title: string;
+  subtitle: string;
+  year: string;
+  thumbnail: string;
+  kind: "album" | "playlist" | string;
+  artistName?: string | null;
+  artistId?: string | null;
+  tracks: Track[];
 }
 
 export interface LyricsResult {

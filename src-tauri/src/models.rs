@@ -9,6 +9,10 @@ pub struct Track {
     pub album: String,
     pub duration_sec: u64,
     pub thumbnail: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,7 +43,7 @@ pub struct HomeCard {
     pub title: String,
     pub subtitle: String,
     pub thumbnail: String,
-    pub kind: String,
+    pub kind: String, // "track" | "playlist" | "album" | "artist"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,8 +56,40 @@ pub struct HomeSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResults {
+    pub top_track: Option<Track>,
+    pub top_artist: Option<HomeCard>,
     pub tracks: Vec<Track>,
+    pub artists: Vec<HomeCard>,
+    pub albums: Vec<HomeCard>,
     pub playlists: Vec<HomeCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub subscribers: String,
+    pub thumbnail: String,
+    pub top_tracks: Vec<Track>,
+    pub albums: Vec<HomeCard>,
+    pub singles: Vec<HomeCard>,
+    pub related_artists: Vec<HomeCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCollection {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub year: String,
+    pub thumbnail: String,
+    pub kind: String, // "album" | "playlist"
+    pub artist_name: Option<String>,
+    pub artist_id: Option<String>,
+    pub tracks: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,7 +3,11 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { listen } from "@tauri-apps/api/event";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
+  import {
+    enable as enableAutostart,
+    disable as disableAutostart,
+    isEnabled as isAutostartEnabled,
+  } from "@tauri-apps/plugin-autostart";
   import {
     Home,
     Search,
@@ -39,16 +43,24 @@
     HardDriveDownload,
     TrendingUp,
     Sparkles,
+    ChevronLeft,
+    ChevronRight,
+    Disc3,
+    User,
+    Library,
   } from "lucide-svelte";
   import { api, formatBytes, formatTime, parseLrc } from "./api";
   import type {
     AppSettings,
+    ArtistProfile,
     DeviceLinkInfo,
     DownloadedTrack,
     HomeCard,
     HomeSection,
     LyricsResult,
     Playlist,
+    RemoteCollection,
+    SearchResults,
     Track,
     UpdateCheckResult,
   } from "./types";
@@ -56,23 +68,65 @@
   type View =
     | { type: "home" }
     | { type: "discover" }
+    | { type: "library" }
     | { type: "search" }
     | { type: "liked" }
     | { type: "downloads" }
-    | { type: "playlist"; id: string; name: string; thumbnail: string; isLocal: boolean }
+    | { type: "artist"; id: string; name: string }
+    | {
+        type: "playlist";
+        id: string;
+        name: string;
+        thumbnail: string;
+        isLocal: boolean;
+        kind?: "album" | "playlist";
+        year?: string;
+        artistName?: string | null;
+        artistId?: string | null;
+      }
     | { type: "settings" };
 
+  let platform = $state<string>("windows");
+  let isMobile = $derived(platform === "android" || platform === "ios");
+
   let view = $state<View>({ type: "home" });
+  let navBack = $state<View[]>([]);
+  let navForward = $state<View[]>([]);
+
+  function navigate(next: View) {
+    navBack = [...navBack.slice(-24), view];
+    navForward = [];
+    view = next;
+  }
+
+  function goBack() {
+    if (navBack.length === 0) return;
+    const prev = navBack[navBack.length - 1];
+    navBack = navBack.slice(0, -1);
+    navForward = [view, ...navForward];
+    view = prev;
+  }
+
+  function goForward() {
+    if (navForward.length === 0) return;
+    const next = navForward[0];
+    navForward = navForward.slice(1);
+    navBack = [...navBack, view];
+    view = next;
+  }
+
   let discoverTab = $state<"top50" | "new" | "recommended">("top50");
+  let searchTab = $state<"all" | "songs" | "artists" | "albums" | "playlists">("all");
   let chartTracks = $state<Track[]>([]);
-  let chartSections = $state<HomeSection[]>([]);
   let newReleaseSections = $state<HomeSection[]>([]);
   let recommendedTracks = $state<Track[]>([]);
   let discoverLoading = $state(false);
   let discoverLoaded = $state(false);
+
   let sidebarCollapsed = $state(false);
   let rightPanel = $state<"none" | "queue" | "lyrics">("none");
   let nowPlayingExpanded = $state(false);
+  let npTab = $state<"cover" | "lyrics" | "queue">("cover");
   let activeMood = $state("Tümü");
 
   let serverPort = $state<number>(0);
@@ -101,16 +155,26 @@
 
   let searchInputEl: HTMLInputElement | undefined;
   let searchQuery = $state("");
-  let searchTracks = $state<Track[]>([]);
-  let searchPlaylists = $state<HomeCard[]>([]);
+  let searchRes = $state<SearchResults>({
+    topTrack: null,
+    topArtist: null,
+    tracks: [],
+    artists: [],
+    albums: [],
+    playlists: [],
+  });
   let searchLoading = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   let moodTracks = $state<Track[]>([]);
   let moodPlaylists = $state<HomeCard[]>([]);
+  let moodAlbums = $state<HomeCard[]>([]);
   let moodLoading = $state(false);
   let homeRecommended = $state<Track[]>([]);
   let homeTopPreview = $state<Track[]>([]);
+
+  let artistProfile = $state<ArtistProfile | null>(null);
+  let artistLoading = $state(false);
 
   let activePlaylistTracks = $state<Track[]>([]);
   let playlistLoading = $state(false);
@@ -208,6 +272,7 @@
   ];
 
   let activeMoodDef = $derived(MOODS.find((m) => m.id === activeMood) ?? MOODS[0]);
+
   const THEME_PRESETS = [
     { name: "Obsidyen & Altın", bg: "#0A0B0D", accent: "#C9A227" },
     { name: "Saf Siyah & Zümrüt", bg: "#060807", accent: "#1DB954" },
@@ -264,6 +329,7 @@
   }
 
   async function toggleAutoStart(enabled: boolean) {
+    if (isMobile) return;
     try {
       if (enabled) await enableAutostart();
       else await disableAutostart();
@@ -386,7 +452,6 @@
     }
     let nextIdx = queueIndex + 1;
     if (userQueuedCount > 0) {
-      // Always honor manually queued tracks first (even if shuffle is enabled)
       userQueuedCount = Math.max(0, userQueuedCount - 1);
     } else if (shuffle && queue.length > 1) {
       nextIdx = Math.floor(Math.random() * queue.length);
@@ -421,7 +486,6 @@
       queue = copy;
       showToast(`Sonraki çalınacak: ${track.title}`);
     } else {
-      // Insert right after previously manually-queued tracks (Spotify behavior!)
       const insertAt = Math.min(copy.length, queueIndex + 1 + userQueuedCount);
       copy.splice(insertAt, 0, track);
       userQueuedCount += 1;
@@ -534,27 +598,55 @@
   function onSearchInput() {
     if (searchTimer) clearTimeout(searchTimer);
     if (!searchQuery.trim()) {
-      searchTracks = [];
+      searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
       return;
     }
-    view = { type: "search" };
+    if (view.type !== "search") navigate({ type: "search" });
+    searchTab = "all";
     searchTimer = setTimeout(async () => {
       searchLoading = true;
       try {
-        const res = await api.searchMusic(searchQuery);
-        searchTracks = res.tracks;
-        searchPlaylists = res.playlists;
+        searchRes = await api.searchMusic(searchQuery);
       } catch {
-        searchTracks = [];
-        searchPlaylists = [];
+        searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
       } finally {
         searchLoading = false;
       }
     }, 260);
   }
 
+  async function openArtistById(artistId: string, fallbackName = "Sanatçı") {
+    nowPlayingExpanded = false;
+    navigate({ type: "artist", id: artistId, name: fallbackName });
+    artistLoading = true;
+    artistProfile = null;
+    try {
+      artistProfile = await api.getArtist(artistId);
+    } catch {
+      showToast("Sanatçı profili yüklenemedi");
+    } finally {
+      artistLoading = false;
+    }
+  }
+
+  async function openArtistFromTrack(track: { artist: string; artistId?: string | null }) {
+    if (track.artistId) {
+      openArtistById(track.artistId, track.artist);
+      return;
+    }
+    const cleanName = track.artist.split(/[,&•·]/)[0].trim();
+    if (!cleanName || cleanName === "Bilinmeyen Sanatçı") return;
+    showToast(`${cleanName} profili açılıyor...`);
+    try {
+      const id = await api.findArtistId(cleanName);
+      openArtistById(id, cleanName);
+    } catch {
+      showToast("Sanatçı profili bulunamadı");
+    }
+  }
+
   async function openDiscover(tab: "top50" | "new" | "recommended" = "top50") {
-    view = { type: "discover" };
+    navigate({ type: "discover" });
     discoverTab = tab;
     if (discoverLoaded) return;
     discoverLoading = true;
@@ -564,7 +656,6 @@
         api.getNewReleases().catch(() => [] as HomeSection[]),
       ]);
       chartTracks = chartsRes[0];
-      chartSections = chartsRes[1];
       newReleaseSections = newRes;
 
       const seedId = history[0]?.id || chartTracks[0]?.id;
@@ -579,10 +670,11 @@
 
   async function selectMood(moodId: string) {
     activeMood = moodId;
-    view = { type: "home" };
+    if (view.type !== "home") navigate({ type: "home" });
     if (moodId === "Tümü") {
       moodTracks = [];
       moodPlaylists = [];
+      moodAlbums = [];
       return;
     }
     const def = MOODS.find((m) => m.id === moodId);
@@ -590,10 +682,12 @@
     moodLoading = true;
     moodTracks = [];
     moodPlaylists = [];
+    moodAlbums = [];
     try {
       const res = await api.searchMusic(def.query);
       moodTracks = res.tracks;
       moodPlaylists = res.playlists;
+      moodAlbums = res.albums;
     } catch {
       showToast("Kategori yüklenemedi");
     } finally {
@@ -601,27 +695,46 @@
     }
   }
 
-  async function openPlaylist(pl: { id: string; name: string; thumbnail: string; isLocal: boolean }) {
-    view = { type: "playlist", ...pl };
+  async function openPlaylist(pl: {
+    id: string;
+    name: string;
+    thumbnail: string;
+    isLocal: boolean;
+    kind?: "album" | "playlist";
+  }) {
+    nowPlayingExpanded = false;
+    navigate({ type: "playlist", ...pl });
     playlistLoading = true;
     activePlaylistTracks = [];
     try {
       if (pl.isLocal) {
         activePlaylistTracks = await api.getPlaylistTracks(pl.id);
       } else {
-        const [title, thumb, tracks] = await api.getRemotePlaylist(pl.id);
-        activePlaylistTracks = tracks;
-        view = { type: "playlist", id: pl.id, name: title || pl.name, thumbnail: thumb || pl.thumbnail, isLocal: false };
+        const col: RemoteCollection = await api.getCollection(pl.id);
+        activePlaylistTracks = col.tracks;
+        view = {
+          type: "playlist",
+          id: pl.id,
+          name: col.title || pl.name,
+          thumbnail: col.thumbnail || pl.thumbnail,
+          isLocal: false,
+          kind: col.kind === "album" ? "album" : "playlist",
+          year: col.year,
+          artistName: col.artistName,
+          artistId: col.artistId,
+        };
       }
     } catch {
-      showToast("Çalma listesi yüklenemedi");
+      showToast("Liste yüklenemedi");
     } finally {
       playlistLoading = false;
     }
   }
 
   async function openCard(card: HomeCard) {
-    if (card.kind === "track") {
+    if (card.kind === "artist" || card.id.startsWith("UC")) {
+      openArtistById(card.id, card.title);
+    } else if (card.kind === "track") {
       playTrack({
         id: card.id,
         title: card.title,
@@ -631,7 +744,13 @@
         thumbnail: card.thumbnail,
       });
     } else {
-      openPlaylist({ id: card.id, name: card.title, thumbnail: card.thumbnail, isLocal: false });
+      openPlaylist({
+        id: card.id,
+        name: card.title,
+        thumbnail: card.thumbnail,
+        isLocal: false,
+        kind: card.kind === "album" || card.id.startsWith("MPREb_") ? "album" : "playlist",
+      });
     }
   }
 
@@ -678,7 +797,7 @@
       const res = await api.checkUpdates();
       updateInfo = res;
       if (manual) {
-        showToast(res.hasUpdate ? `Yeni sürüm mevcut: v${res.latestVersion}` : "Chester Music güncel!");
+        showToast(res.hasUpdate ? `Yeni sürüm mevcut: v${res.latestVersion}` : "Chester Music güncel");
       }
     } catch {
       if (manual) showToast("Güncelleme kontrol edilemedi");
@@ -689,19 +808,19 @@
 
   async function handleInstallUpdate() {
     if (!updateInfo) return;
-    if (updateInfo.downloadUrl) {
+    if (platform === "windows" && updateInfo.downloadUrl) {
       installingUpdate = true;
       showToast("Güncelleme indiriliyor...");
       try {
         await api.downloadAndInstallUpdate(updateInfo.downloadUrl);
-        showToast("Kurulum başlatıldı!");
+        showToast("Kurulum başlatıldı");
       } catch {
         openUrl(updateInfo.releaseUrl);
       } finally {
         installingUpdate = false;
       }
     } else {
-      openUrl(updateInfo.releaseUrl);
+      openUrl(updateInfo.downloadUrl || updateInfo.releaseUrl);
     }
   }
 
@@ -709,11 +828,12 @@
     e.preventDefault();
     e.stopPropagation();
     const x = Math.min(e.clientX, window.innerWidth - 230);
-    const y = Math.min(e.clientY, window.innerHeight - 280);
+    const y = Math.min(e.clientY, window.innerHeight - 310);
     ctxMenu = { x, y, track };
   }
 
   function handleWindowAction(action: "min" | "max" | "close") {
+    if (isMobile) return;
     const win = getCurrentWindow();
     if (action === "min") win.minimize();
     else if (action === "max") win.toggleMaximize();
@@ -740,10 +860,18 @@
       }
     });
 
-    const loadedSettings = await api.getSettings();
     try {
-      loadedSettings.autoStart = await isAutostartEnabled();
-    } catch {}
+      platform = await api.getPlatform();
+    } catch {
+      platform = /Android|iPhone|iPad/i.test(navigator.userAgent) ? "android" : "windows";
+    }
+
+    const loadedSettings = await api.getSettings();
+    if (!isMobile) {
+      try {
+        loadedSettings.autoStart = await isAutostartEnabled();
+      } catch {}
+    }
     settings = loadedSettings;
     volume = loadedSettings.volume ?? 0.8;
     applyTheme(loadedSettings);
@@ -767,7 +895,6 @@
       .catch(() => {})
       .finally(() => (homeLoading = false));
 
-    // Populate live Top 50 preview & personalized recommendations on Home
     api
       .getCharts()
       .then(([tracks]) => {
@@ -817,7 +944,7 @@
   oncanplay={() => (isBuffering = false)}
   onerror={() => {
     isBuffering = false;
-    showToast("Ses akışı yüklenemedi, sonraki deneniyor...");
+    showToast("Ses akışı yüklenemedi");
   }}
   ontimeupdate={() => {
     currentTime = audioEl.currentTime || 0;
@@ -828,16 +955,26 @@
   onended={playNext}
 ></audio>
 
-<div class="shell">
+<div class="shell" class:mobile-app={isMobile}>
   <!-- TOP BAR -->
   <header class="topbar" data-tauri-drag-region>
     <div class="topbar-left">
-      <button class="icon-btn" onclick={() => (sidebarCollapsed = !sidebarCollapsed)} title="Kenar Çubuğu">
-        {#if sidebarCollapsed}<PanelLeftOpen size={18} />{:else}<PanelLeftClose size={18} />{/if}
+      {#if !isMobile}
+        <button class="icon-btn" onclick={() => (sidebarCollapsed = !sidebarCollapsed)} title="Kenar Çubuğu">
+          {#if sidebarCollapsed}<PanelLeftOpen size={18} />{:else}<PanelLeftClose size={18} />{/if}
+        </button>
+      {/if}
+      <button class="icon-btn" onclick={goBack} disabled={navBack.length === 0} title="Geri">
+        <ChevronLeft size={18} />
       </button>
-      <button class="icon-btn" class:active={view.type === "home"} onclick={() => (view = { type: "home" })} title="Ana Sayfa">
-        <Home size={18} />
-      </button>
+      {#if !isMobile}
+        <button class="icon-btn" onclick={goForward} disabled={navForward.length === 0} title="İleri">
+          <ChevronRight size={18} />
+        </button>
+        <button class="icon-btn" class:active={view.type === "home"} onclick={() => navigate({ type: "home" })} title="Ana Sayfa">
+          <Home size={18} />
+        </button>
+      {/if}
     </div>
 
     <div class="search-wrap">
@@ -845,100 +982,110 @@
       <input
         bind:this={searchInputEl}
         type="text"
-        placeholder="Şarkı, sanatçı veya albüm ara... (Ctrl+F)"
+        placeholder={isMobile ? "Şarkı, sanatçı, albüm ara..." : "Şarkı, sanatçı veya albüm ara... (Ctrl+F)"}
         bind:value={searchQuery}
         oninput={onSearchInput}
         onkeydown={(e) => e.key === "Enter" && onSearchInput()}
       />
       {#if searchQuery}
-        <button class="clear-btn" onclick={() => { searchQuery = ""; searchTracks = []; }}>
+        <button
+          class="clear-btn"
+          onclick={() => {
+            searchQuery = "";
+            searchRes = { topTrack: null, topArtist: null, tracks: [], artists: [], albums: [], playlists: [] };
+          }}
+        >
           <X size={14} />
         </button>
       {/if}
     </div>
 
     <div class="topbar-right">
-      {#if updateInfo?.hasUpdate}
+      {#if updateInfo?.hasUpdate && !isMobile}
         <button class="update-pill" onclick={handleInstallUpdate} disabled={installingUpdate}>
-          <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion} Güncelle`}
+          <Download size={13} /> {installingUpdate ? "İndiriliyor..." : `v${updateInfo.latestVersion}`}
         </button>
       {/if}
-      <button class="icon-btn" onclick={openDeviceModal} title="Mobil ile Eşleştir (QR)">
-        <Smartphone size={18} />
-      </button>
-      <button class="icon-btn" class:active={view.type === "settings"} onclick={() => (view = { type: "settings" })} title="Ayarlar">
-        <Settings size={18} />
-      </button>
-      <div class="win-controls">
-        <button class="win-btn" onclick={() => handleWindowAction("min")} title="Küçült"><Minus size={14} /></button>
-        <button class="win-btn" onclick={() => handleWindowAction("max")} title="Büyüt"><Square size={12} /></button>
-        <button class="win-btn close" onclick={() => handleWindowAction("close")} title="Kapat"><X size={15} /></button>
-      </div>
+      {#if !isMobile}
+        <button class="icon-btn" onclick={openDeviceModal} title="Mobil Kumanda (QR)">
+          <Smartphone size={18} />
+        </button>
+        <button class="icon-btn" class:active={view.type === "settings"} onclick={() => navigate({ type: "settings" })} title="Ayarlar">
+          <Settings size={18} />
+        </button>
+        <div class="win-controls">
+          <button class="win-btn" onclick={() => handleWindowAction("min")} title="Küçült"><Minus size={14} /></button>
+          <button class="win-btn" onclick={() => handleWindowAction("max")} title="Büyüt"><Square size={12} /></button>
+          <button class="win-btn close" onclick={() => handleWindowAction("close")} title="Kapat"><X size={15} /></button>
+        </div>
+      {/if}
     </div>
   </header>
 
   <!-- BODY -->
   <div class="body-grid">
-    <!-- LEFT SIDEBAR -->
-    <aside class="sidebar" class:collapsed={sidebarCollapsed}>
-      <div class="brand">
-        <img src="/logo.png" alt="Chester" class="brand-logo" />
-        {#if !sidebarCollapsed}
-          <span class="brand-name">Chester Music</span>
-        {/if}
-      </div>
+    <!-- LEFT SIDEBAR (Desktop only) -->
+    {#if !isMobile}
+      <aside class="sidebar" class:collapsed={sidebarCollapsed}>
+        <div class="brand">
+          <img src="/logo.png" alt="Chester" class="brand-logo" />
+          {#if !sidebarCollapsed}
+            <span class="brand-name">Chester Music</span>
+          {/if}
+        </div>
 
-      <nav class="nav-list">
-        <button class="nav-item" class:active={view.type === "home"} onclick={() => (view = { type: "home" })}>
-          <Home size={18} />
-          {#if !sidebarCollapsed}<span>Ana Sayfa</span>{/if}
-        </button>
-        <button class="nav-item" class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
-          <TrendingUp size={18} />
-          {#if !sidebarCollapsed}<span>Top 50 & Keşfet</span>{/if}
-        </button>
-        <button class="nav-item" class:active={view.type === "liked"} onclick={() => (view = { type: "liked" })}>
-          <Heart size={18} />
-          {#if !sidebarCollapsed}<span>Beğenilenler</span><span class="count">{likedTracks.length}</span>{/if}
-        </button>
-        <button class="nav-item" class:active={view.type === "downloads"} onclick={() => (view = { type: "downloads" })}>
-          <HardDriveDownload size={18} />
-          {#if !sidebarCollapsed}<span>İndirilenler</span><span class="count">{downloads.length}</span>{/if}
-        </button>
-      </nav>
-
-      <div class="sidebar-divider"></div>
-
-      <div class="lib-header">
-        {#if !sidebarCollapsed}<span>Çalma Listeleri</span>{/if}
-        <button class="icon-btn small" onclick={() => (showImportModal = true)} title="Yeni Liste / YouTube & Spotify İçe Aktar">
-          <Plus size={16} />
-        </button>
-      </div>
-
-      <div class="playlist-list">
-        {#each playlists as pl}
-          <button
-            class="pl-item"
-            class:active={view.type === "playlist" && view.id === pl.id}
-            onclick={() => openPlaylist(pl)}
-            title={pl.name}
-          >
-            {#if pl.thumbnail}
-              <img src={pl.thumbnail} alt="" class="pl-thumb" loading="lazy" />
-            {:else}
-              <div class="pl-thumb placeholder"><Music size={15} /></div>
-            {/if}
-            {#if !sidebarCollapsed}
-              <div class="pl-meta">
-                <div class="truncate pl-name">{pl.name}</div>
-                <div class="pl-sub">{pl.trackCount} şarkı</div>
-              </div>
-            {/if}
+        <nav class="nav-list">
+          <button class="nav-item" class:active={view.type === "home"} onclick={() => navigate({ type: "home" })}>
+            <Home size={18} />
+            {#if !sidebarCollapsed}<span>Ana Sayfa</span>{/if}
           </button>
-        {/each}
-      </div>
-    </aside>
+          <button class="nav-item" class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
+            <TrendingUp size={18} />
+            {#if !sidebarCollapsed}<span>Top 50 & Keşfet</span>{/if}
+          </button>
+          <button class="nav-item" class:active={view.type === "liked"} onclick={() => navigate({ type: "liked" })}>
+            <Heart size={18} />
+            {#if !sidebarCollapsed}<span>Beğenilenler</span><span class="count">{likedTracks.length}</span>{/if}
+          </button>
+          <button class="nav-item" class:active={view.type === "downloads"} onclick={() => navigate({ type: "downloads" })}>
+            <HardDriveDownload size={18} />
+            {#if !sidebarCollapsed}<span>İndirilenler</span><span class="count">{downloads.length}</span>{/if}
+          </button>
+        </nav>
+
+        <div class="sidebar-divider"></div>
+
+        <div class="lib-header">
+          {#if !sidebarCollapsed}<span>Çalma Listeleri</span>{/if}
+          <button class="icon-btn small" onclick={() => (showImportModal = true)} title="Yeni Liste / YouTube & Spotify İçe Aktar">
+            <Plus size={16} />
+          </button>
+        </div>
+
+        <div class="playlist-list">
+          {#each playlists as pl}
+            <button
+              class="pl-item"
+              class:active={view.type === "playlist" && view.id === pl.id}
+              onclick={() => openPlaylist(pl)}
+              title={pl.name}
+            >
+              {#if pl.thumbnail}
+                <img src={pl.thumbnail} alt="" class="pl-thumb" loading="lazy" />
+              {:else}
+                <div class="pl-thumb placeholder"><Music size={15} /></div>
+              {/if}
+              {#if !sidebarCollapsed}
+                <div class="pl-meta">
+                  <div class="truncate pl-name">{pl.name}</div>
+                  <div class="pl-sub">{pl.trackCount} şarkı</div>
+                </div>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </aside>
+    {/if}
 
     <!-- MAIN CONTENT -->
     <main class="main-view">
@@ -973,8 +1120,27 @@
             </div>
 
             {#if moodLoading}
-              <div class="muted-state">{activeMoodDef.label} seçkisi hazırlanıyor...</div>
+              <div class="muted-state">{activeMoodDef.label} seçkisi yükleniyor...</div>
             {:else}
+              {#if moodAlbums.length > 0}
+                <section class="shelf">
+                  <h2>Albümler</h2>
+                  <div class="card-row">
+                    {#each moodAlbums as card}
+                      <div class="music-card" role="button" tabindex="0" onclick={() => openCard(card)}>
+                        <div class="card-art-wrap">
+                          <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                          <span class="kind-pill">ALBÜM</span>
+                          <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                        </div>
+                        <div class="truncate card-title">{card.title}</div>
+                        <div class="truncate card-sub">{card.subtitle}</div>
+                      </div>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
               {#if moodPlaylists.length > 0}
                 <section class="shelf">
                   <h2>Öne Çıkan Çalma Listeleri</h2>
@@ -995,7 +1161,7 @@
 
               {#if moodTracks.length > 0}
                 <section class="shelf">
-                  <h2>Seçilen Şarkılar</h2>
+                  <h2>Şarkılar</h2>
                   <div class="track-table">
                     <div class="track-head">
                       <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
@@ -1014,35 +1180,21 @@
                           <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                           <div class="track-text">
                             <div class="truncate row-title">{track.title}</div>
-                            <div class="truncate row-artist">{track.artist}</div>
+                            <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                              {track.artist}
+                            </button>
                           </div>
                         </div>
                         <span class="truncate row-album">{track.album || "—"}</span>
                         <div class="row-actions">
-                          <button
-                            class="mini-act"
-                            class:done={downloadedSet.has(track.id)}
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              handleDownloadTrack(track);
-                            }}
-                          >
+                          <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
                             {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
                           </button>
-                          <button
-                            class="mini-act"
-                            class:liked={likedSet.has(track.id)}
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              toggleLikeTrack(track);
-                            }}
-                          >
+                          <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
                             <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                           </button>
                           <span class="row-dur">{formatTime(track.durationSec)}</span>
-                          <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
-                            <MoreHorizontal size={16} />
-                          </button>
+                          <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
                         </div>
                       </div>
                     {/each}
@@ -1072,7 +1224,6 @@
               </div>
             {/if}
 
-            <!-- Mood & Genre Tiles -->
             <section class="shelf">
               <h2>Ruh Haline Göre Dinle</h2>
               <div class="mood-tiles">
@@ -1088,7 +1239,6 @@
               </div>
             </section>
 
-            <!-- Personalized Recommendations on Home -->
             {#if homeRecommended.length > 0}
               <section class="shelf">
                 <div class="shelf-head">
@@ -1109,14 +1259,15 @@
                         <div class="card-play"><Play size={18} fill="currentColor" /></div>
                       </div>
                       <div class="truncate card-title">{track.title}</div>
-                      <div class="truncate card-sub">{track.artist}</div>
+                      <button class="truncate card-sub artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
                     </div>
                   {/each}
                 </div>
               </section>
             {/if}
 
-            <!-- Weekly Top 50 Preview on Home -->
             {#if homeTopPreview.length > 0}
               <section class="shelf">
                 <div class="shelf-head">
@@ -1138,7 +1289,9 @@
                         <div class="card-play"><Play size={18} fill="currentColor" /></div>
                       </div>
                       <div class="truncate card-title">{track.title}</div>
-                      <div class="truncate card-sub">{track.artist}</div>
+                      <button class="truncate card-sub artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
                     </div>
                   {/each}
                 </div>
@@ -1170,7 +1323,8 @@
                           })}
                       >
                         <div class="card-art-wrap">
-                          <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                          <img src={card.thumbnail} alt="" class="card-art" class:round-art={card.kind === "artist"} loading="lazy" />
+                          {#if card.kind === "album"}<span class="kind-pill">ALBÜM</span>{/if}
                           <div class="card-play"><Play size={18} fill="currentColor" /></div>
                         </div>
                         <div class="truncate card-title">{card.title}</div>
@@ -1183,29 +1337,201 @@
             {/if}
           {/if}
         </div>
+      {:else if view.type === "library"}
+        <!-- MOBILE LIBRARY HUB -->
+        <div class="page ambient-top">
+          <div class="shelf-head">
+            <h1 class="page-title" style="margin-bottom:0">Kitaplık</h1>
+            <button class="primary-play small-btn" onclick={() => (showImportModal = true)}>
+              <Plus size={16} /> Ekle / İçe Aktar
+            </button>
+          </div>
+
+          <div class="quick-grid" style="margin-top:16px">
+            <button class="quick-card" onclick={() => navigate({ type: "liked" })}>
+              <div class="quick-img liked-hero"><Heart size={22} fill="currentColor" /></div>
+              <div class="quick-text">
+                <div class="quick-title">Beğenilen Şarkılar</div>
+                <div class="quick-sub">{likedTracks.length} şarkı</div>
+              </div>
+            </button>
+            <button class="quick-card" onclick={() => navigate({ type: "downloads" })}>
+              <div class="quick-img liked-hero"><HardDriveDownload size={22} /></div>
+              <div class="quick-text">
+                <div class="quick-title">İndirilenler</div>
+                <div class="quick-sub">{downloads.length} şarkı • {formatBytes(totalDownloadBytes)}</div>
+              </div>
+            </button>
+          </div>
+
+          <section class="shelf">
+            <h2>Çalma Listelerin ({playlists.length})</h2>
+            {#if playlists.length === 0}
+              <div class="muted-state">Henüz çalma listen yok. Yukarıdan yeni liste oluştur veya YouTube / Spotify linki aktar.</div>
+            {:else}
+              <div class="card-row">
+                {#each playlists as pl}
+                  <div class="music-card" role="button" tabindex="0" onclick={() => openPlaylist(pl)}>
+                    <div class="card-art-wrap">
+                      {#if pl.thumbnail}
+                        <img src={pl.thumbnail} alt="" class="card-art" loading="lazy" />
+                      {:else}
+                        <div class="card-art liked-hero"><Music size={34} /></div>
+                      {/if}
+                      <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                    </div>
+                    <div class="truncate card-title">{pl.name}</div>
+                    <div class="truncate card-sub">{pl.trackCount} şarkı</div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
+        </div>
+      {:else if view.type === "artist"}
+        <!-- SPOTIFY-STYLE ARTIST PROFILE -->
+        <div class="page ambient-top">
+          {#if artistLoading}
+            <div class="muted-state">Sanatçı profili yükleniyor...</div>
+          {:else if artistProfile}
+            <div class="hero artist-hero">
+              {#if artistProfile.thumbnail}
+                <img src={artistProfile.thumbnail} alt="" class="hero-art round-art" />
+              {:else}
+                <div class="hero-art round-art liked-hero"><User size={50} /></div>
+              {/if}
+              <div class="hero-info">
+                <span class="hero-tag">SANATÇI</span>
+                <h1>{artistProfile.name}</h1>
+                {#if artistProfile.subscribers}
+                  <p>{artistProfile.subscribers}</p>
+                {/if}
+                <div class="hero-btns">
+                  {#if artistProfile.topTracks.length > 0}
+                    <button class="primary-play" onclick={() => playTrack(artistProfile!.topTracks[0], artistProfile!.topTracks, 0)}>
+                      <Play size={18} fill="currentColor" /> Çal
+                    </button>
+                    <button
+                      class="ghost-btn"
+                      onclick={() => {
+                        const shuffled = [...artistProfile!.topTracks].sort(() => Math.random() - 0.5);
+                        playTrack(shuffled[0], shuffled, 0);
+                      }}
+                    >
+                      <Shuffle size={15} /> Karıştır
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+
+            {#if artistProfile.topTracks.length > 0}
+              <section class="shelf">
+                <h2>Popüler</h2>
+                <div class="track-table">
+                  <div class="track-head">
+                    <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+                  </div>
+                  {#each artistProfile.topTracks as track, i}
+                    <div
+                      class="track-row"
+                      class:playing={currentTrack?.id === track.id}
+                      role="button"
+                      tabindex="0"
+                      onclick={() => playTrack(track, artistProfile!.topTracks, i)}
+                      oncontextmenu={(e) => openContextMenu(e, track)}
+                    >
+                      <span class="idx">{i + 1}</span>
+                      <div class="track-main">
+                        <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
+                        <div class="track-text">
+                          <div class="truncate row-title">{track.title}</div>
+                          <div class="truncate row-artist">{track.artist}</div>
+                        </div>
+                      </div>
+                      <span class="truncate row-album">{track.album || "—"}</span>
+                      <div class="row-actions">
+                        <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
+                          {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                        </button>
+                        <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
+                          <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
+                        </button>
+                        <span class="row-dur">{formatTime(track.durationSec)}</span>
+                        <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if artistProfile.albums.length > 0}
+              <section class="shelf">
+                <h2>Albümler</h2>
+                <div class="card-row">
+                  {#each artistProfile.albums as album}
+                    <div class="music-card" role="button" tabindex="0" onclick={() => openCard(album)}>
+                      <div class="card-art-wrap">
+                        <img src={album.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <span class="kind-pill">ALBÜM</span>
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{album.title}</div>
+                      <div class="truncate card-sub">{album.subtitle}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if artistProfile.singles.length > 0}
+              <section class="shelf">
+                <h2>Single'lar ve EP'ler</h2>
+                <div class="card-row">
+                  {#each artistProfile.singles as single}
+                    <div class="music-card" role="button" tabindex="0" onclick={() => openCard(single)}>
+                      <div class="card-art-wrap">
+                        <img src={single.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{single.title}</div>
+                      <div class="truncate card-sub">{single.subtitle}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if artistProfile.relatedArtists.length > 0}
+              <section class="shelf">
+                <h2>Benzer Sanatçılar</h2>
+                <div class="card-row">
+                  {#each artistProfile.relatedArtists as rel}
+                    <div class="music-card artist-card" role="button" tabindex="0" onclick={() => openArtistById(rel.id, rel.title)}>
+                      <div class="card-art-wrap">
+                        <img src={rel.thumbnail} alt="" class="card-art round-art" loading="lazy" />
+                      </div>
+                      <div class="truncate card-title">{rel.title}</div>
+                      <div class="truncate card-sub">Sanatçı</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+          {:else}
+            <div class="muted-state">Sanatçı bulunamadı.</div>
+          {/if}
+        </div>
       {:else if view.type === "discover"}
         <div class="page ambient-top">
           <div class="home-header">
-            <h1 class="greeting">Keşfet & Canlı Listeler</h1>
+            <h1 class="greeting">Keşfet & Listeler</h1>
             <div class="mood-bar">
-              <button class="mood-chip" class:active={discoverTab === "top50"} onclick={() => (discoverTab = "top50")}>
-                Haftanın Top 50
-              </button>
-              <button class="mood-chip" class:active={discoverTab === "new"} onclick={() => (discoverTab = "new")}>
-                Yeni Çıkanlar
-              </button>
-              <button class="mood-chip" class:active={discoverTab === "recommended"} onclick={() => (discoverTab = "recommended")}>
-                Sana Özel Önerilenler
-              </button>
-              <button
-                class="mood-chip"
-                onclick={() => {
-                  discoverLoaded = false;
-                  openDiscover(discoverTab);
-                }}
-              >
-                ↻ Yenile
-              </button>
+              <button class="mood-chip" class:active={discoverTab === "top50"} onclick={() => (discoverTab = "top50")}>Haftanın Top 50</button>
+              <button class="mood-chip" class:active={discoverTab === "new"} onclick={() => (discoverTab = "new")}>Yeni Çıkanlar</button>
+              <button class="mood-chip" class:active={discoverTab === "recommended"} onclick={() => (discoverTab = "recommended")}>Sana Özel</button>
+              <button class="mood-chip" onclick={() => { discoverLoaded = false; openDiscover(discoverTab); }}>↻ Yenile</button>
             </div>
           </div>
 
@@ -1244,35 +1570,21 @@
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
                       <div class="truncate row-title">{track.title}</div>
-                      <div class="truncate row-artist">{track.artist}</div>
+                      <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
                     </div>
                   </div>
                   <span class="truncate row-album">{track.album || "—"}</span>
                   <div class="row-actions">
-                    <button
-                      class="mini-act"
-                      class:done={downloadedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleDownloadTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
                       {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
                     </button>
-                    <button
-                      class="mini-act"
-                      class:liked={likedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        toggleLikeTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
                       <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                     </button>
                     <span class="row-dur">{formatTime(track.durationSec)}</span>
-                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
-                      <MoreHorizontal size={16} />
-                    </button>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
                   </div>
                 </div>
               {/each}
@@ -1283,24 +1595,10 @@
                 <h2>{section.title}</h2>
                 <div class="card-row">
                   {#each section.items as card}
-                    <div
-                      class="music-card"
-                      role="button"
-                      tabindex="0"
-                      onclick={() => openCard(card)}
-                      oncontextmenu={(e) =>
-                        card.kind === "track" &&
-                        openContextMenu(e, {
-                          id: card.id,
-                          title: card.title,
-                          artist: card.subtitle,
-                          album: "",
-                          durationSec: 0,
-                          thumbnail: card.thumbnail,
-                        })}
-                    >
+                    <div class="music-card" role="button" tabindex="0" onclick={() => openCard(card)}>
                       <div class="card-art-wrap">
                         <img src={card.thumbnail} alt="" class="card-art" loading="lazy" />
+                        {#if card.kind === "album"}<span class="kind-pill">ALBÜM</span>{/if}
                         <div class="card-play"><Play size={18} fill="currentColor" /></div>
                       </div>
                       <div class="truncate card-title">{card.title}</div>
@@ -1316,7 +1614,7 @@
               <div class="hero-info">
                 <span class="hero-tag">SENİN İÇİN</span>
                 <h1>Sana Özel Önerilenler</h1>
-                <p>Son dinlediklerine göre canlı seçilen {recommendedTracks.length} şarkı</p>
+                <p>{recommendedTracks.length} şarkı</p>
                 {#if recommendedTracks.length > 0}
                   <button class="primary-play" onclick={() => playTrack(recommendedTracks[0], recommendedTracks, 0)}>
                     <Play size={18} fill="currentColor" /> Çal
@@ -1342,35 +1640,21 @@
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
                       <div class="truncate row-title">{track.title}</div>
-                      <div class="truncate row-artist">{track.artist}</div>
+                      <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
                     </div>
                   </div>
                   <span class="truncate row-album">{track.album || "—"}</span>
                   <div class="row-actions">
-                    <button
-                      class="mini-act"
-                      class:done={downloadedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleDownloadTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
                       {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
                     </button>
-                    <button
-                      class="mini-act"
-                      class:liked={likedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        toggleLikeTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
                       <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                     </button>
                     <span class="row-dur">{formatTime(track.durationSec)}</span>
-                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
-                      <MoreHorizontal size={16} />
-                    </button>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
                   </div>
                 </div>
               {/each}
@@ -1378,66 +1662,150 @@
           {/if}
         </div>
       {:else if view.type === "search"}
+        <!-- SPOTIFY-GRADE SEARCH RESULTS -->
         <div class="page ambient-top">
-          <h1 class="page-title">Arama: {searchQuery}</h1>
+          <div class="home-header">
+            <h1 class="page-title" style="margin-bottom:0">Arama: {searchQuery}</h1>
+            <div class="mood-bar">
+              <button class="mood-chip" class:active={searchTab === "all"} onclick={() => (searchTab = "all")}>Tümü</button>
+              <button class="mood-chip" class:active={searchTab === "songs"} onclick={() => (searchTab = "songs")}>
+                Şarkılar ({searchRes.tracks.length})
+              </button>
+              <button class="mood-chip" class:active={searchTab === "artists"} onclick={() => (searchTab = "artists")}>
+                Sanatçılar ({searchRes.artists.length})
+              </button>
+              <button class="mood-chip" class:active={searchTab === "albums"} onclick={() => (searchTab = "albums")}>
+                Albümler ({searchRes.albums.length})
+              </button>
+              <button class="mood-chip" class:active={searchTab === "playlists"} onclick={() => (searchTab = "playlists")}>
+                Listeler ({searchRes.playlists.length})
+              </button>
+            </div>
+          </div>
+
           {#if searchLoading}
             <div class="muted-state">Aranıyor...</div>
-          {:else if searchTracks.length === 0}
+          {:else if searchRes.tracks.length === 0 && searchRes.artists.length === 0 && searchRes.albums.length === 0}
             <div class="muted-state">Sonuç bulunamadı.</div>
           {:else}
-            <div class="track-table">
-              <div class="track-head">
-                <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+            {#if searchTab === "all" && (searchRes.topArtist || searchRes.topTrack)}
+              <div class="top-res-grid">
+                {#if searchRes.topArtist}
+                  <div class="top-result-card" role="button" tabindex="0" onclick={() => openArtistById(searchRes.topArtist!.id, searchRes.topArtist!.title)}>
+                    <span class="hero-tag">EN İYİ SONUÇ</span>
+                    <img src={searchRes.topArtist.thumbnail} alt="" class="top-res-img round-art" />
+                    <h2>{searchRes.topArtist.title}</h2>
+                    <p>{searchRes.topArtist.subtitle || "Sanatçı"}</p>
+                  </div>
+                {:else if searchRes.topTrack}
+                  <div class="top-result-card" role="button" tabindex="0" onclick={() => playTrack(searchRes.topTrack!, searchRes.tracks, 0)}>
+                    <span class="hero-tag">EN İYİ SONUÇ</span>
+                    <img src={searchRes.topTrack.thumbnail} alt="" class="top-res-img" />
+                    <h2 class="truncate">{searchRes.topTrack.title}</h2>
+                    <button class="artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(searchRes.topTrack!); }}>
+                      {searchRes.topTrack.artist}
+                    </button>
+                  </div>
+                {/if}
               </div>
-              {#each searchTracks as track, i}
-                <div
-                  class="track-row"
-                  class:playing={currentTrack?.id === track.id}
-                  role="button"
-                  tabindex="0"
-                  onclick={() => playTrack(track, searchTracks, i)}
-                  oncontextmenu={(e) => openContextMenu(e, track)}
-                >
-                  <span class="idx">{i + 1}</span>
-                  <div class="track-main">
-                    <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
-                    <div class="track-text">
-                      <div class="truncate row-title">{track.title}</div>
-                      <div class="truncate row-artist">{track.artist}</div>
+            {/if}
+
+            {#if (searchTab === "all" || searchTab === "artists") && searchRes.artists.length > 0}
+              <section class="shelf">
+                <h2>Sanatçılar</h2>
+                <div class="card-row">
+                  {#each searchRes.artists as artist}
+                    <div class="music-card artist-card" role="button" tabindex="0" onclick={() => openArtistById(artist.id, artist.title)}>
+                      <div class="card-art-wrap">
+                        <img src={artist.thumbnail} alt="" class="card-art round-art" loading="lazy" />
+                      </div>
+                      <div class="truncate card-title">{artist.title}</div>
+                      <div class="truncate card-sub">{artist.subtitle || "Sanatçı"}</div>
                     </div>
-                  </div>
-                  <span class="truncate row-album">{track.album || "—"}</span>
-                  <div class="row-actions">
-                    <button
-                      class="mini-act"
-                      class:done={downloadedSet.has(track.id)}
-                      title={downloadedSet.has(track.id) ? "İndirildi" : "İndir (Çevrimdışı)"}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleDownloadTrack(track);
-                      }}
-                    >
-                      {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
-                    </button>
-                    <button
-                      class="mini-act"
-                      class:liked={likedSet.has(track.id)}
-                      title="Beğen"
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        toggleLikeTrack(track);
-                      }}
-                    >
-                      <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
-                    </button>
-                    <span class="row-dur">{formatTime(track.durationSec)}</span>
-                    <button class="mini-act" title="Diğer" onclick={(e) => openContextMenu(e, track)}>
-                      <MoreHorizontal size={16} />
-                    </button>
-                  </div>
+                  {/each}
                 </div>
-              {/each}
-            </div>
+              </section>
+            {/if}
+
+            {#if (searchTab === "all" || searchTab === "albums") && searchRes.albums.length > 0}
+              <section class="shelf">
+                <h2>Albümler</h2>
+                <div class="card-row">
+                  {#each searchRes.albums as album}
+                    <div class="music-card" role="button" tabindex="0" onclick={() => openCard(album)}>
+                      <div class="card-art-wrap">
+                        <img src={album.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <span class="kind-pill">ALBÜM</span>
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{album.title}</div>
+                      <div class="truncate card-sub">{album.subtitle}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if (searchTab === "all" || searchTab === "songs") && searchRes.tracks.length > 0}
+              <section class="shelf">
+                <h2>Şarkılar</h2>
+                <div class="track-table">
+                  <div class="track-head">
+                    <span>#</span><span>BAŞLIK</span><span>ALBÜM</span><span class="right">İŞLEMLER</span>
+                  </div>
+                  {#each searchRes.tracks as track, i}
+                    <div
+                      class="track-row"
+                      class:playing={currentTrack?.id === track.id}
+                      role="button"
+                      tabindex="0"
+                      onclick={() => playTrack(track, searchRes.tracks, i)}
+                      oncontextmenu={(e) => openContextMenu(e, track)}
+                    >
+                      <span class="idx">{i + 1}</span>
+                      <div class="track-main">
+                        <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
+                        <div class="track-text">
+                          <div class="truncate row-title">{track.title}</div>
+                          <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                            {track.artist}
+                          </button>
+                        </div>
+                      </div>
+                      <span class="truncate row-album">{track.album || "—"}</span>
+                      <div class="row-actions">
+                        <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
+                          {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
+                        </button>
+                        <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
+                          <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
+                        </button>
+                        <span class="row-dur">{formatTime(track.durationSec)}</span>
+                        <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if (searchTab === "all" || searchTab === "playlists") && searchRes.playlists.length > 0}
+              <section class="shelf">
+                <h2>Çalma Listeleri</h2>
+                <div class="card-row">
+                  {#each searchRes.playlists as pl}
+                    <div class="music-card" role="button" tabindex="0" onclick={() => openCard(pl)}>
+                      <div class="card-art-wrap">
+                        <img src={pl.thumbnail} alt="" class="card-art" loading="lazy" />
+                        <div class="card-play"><Play size={18} fill="currentColor" /></div>
+                      </div>
+                      <div class="truncate card-title">{pl.title}</div>
+                      <div class="truncate card-sub">{pl.subtitle}</div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
           {/if}
         </div>
       {:else if view.type === "liked"}
@@ -1474,34 +1842,21 @@
                   <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                   <div class="track-text">
                     <div class="truncate row-title">{track.title}</div>
-                    <div class="truncate row-artist">{track.artist}</div>
+                    <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                      {track.artist}
+                    </button>
                   </div>
                 </div>
                 <span class="truncate row-album">{track.album || "—"}</span>
                 <div class="row-actions">
-                  <button
-                    class="mini-act"
-                    class:done={downloadedSet.has(track.id)}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      handleDownloadTrack(track);
-                    }}
-                  >
+                  <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
                     {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
                   </button>
-                  <button
-                    class="mini-act liked"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      toggleLikeTrack(track);
-                    }}
-                  >
+                  <button class="mini-act liked" onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
                     <Heart size={15} fill="currentColor" />
                   </button>
                   <span class="row-dur">{formatTime(track.durationSec)}</span>
-                  <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
-                    <MoreHorizontal size={16} />
-                  </button>
+                  <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
                 </div>
               </div>
             {/each}
@@ -1516,15 +1871,7 @@
               <h1>İndirilenler</h1>
               <p>{downloads.length} şarkı • {formatBytes(totalDownloadBytes)}</p>
               {#if downloads.length > 0}
-                <button
-                  class="primary-play"
-                  onclick={() =>
-                    playTrack(
-                      downloads[0].track,
-                      downloads.map((d) => d.track),
-                      0,
-                    )}
-                >
+                <button class="primary-play" onclick={() => playTrack(downloads[0].track, downloads.map((d) => d.track), 0)}>
                   <Play size={18} fill="currentColor" /> Tümünü Çal
                 </button>
               {/if}
@@ -1532,9 +1879,7 @@
           </div>
 
           {#if downloads.length === 0}
-            <div class="muted-state">
-              Henüz indirilen şarkı yok. Herhangi bir şarkının yanındaki indirme ikonuna tıklayarak çevrimdışı kaydedebilirsin.
-            </div>
+            <div class="muted-state">Henüz indirilen şarkı yok. Şarkıların yanındaki indirme ikonuna dokunarak çevrimdışı kaydedebilirsin.</div>
           {:else}
             <div class="track-table">
               <div class="track-head">
@@ -1546,12 +1891,7 @@
                   class:playing={currentTrack?.id === dl.track.id}
                   role="button"
                   tabindex="0"
-                  onclick={() =>
-                    playTrack(
-                      dl.track,
-                      downloads.map((d) => d.track),
-                      i,
-                    )}
+                  onclick={() => playTrack(dl.track, downloads.map((d) => d.track), i)}
                   oncontextmenu={(e) => openContextMenu(e, dl.track)}
                 >
                   <span class="idx">{i + 1}</span>
@@ -1559,20 +1899,15 @@
                     <img src={dl.track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
                       <div class="truncate row-title">{dl.track.title}</div>
-                      <div class="truncate row-artist">{dl.track.artist}</div>
+                      <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(dl.track); }}>
+                        {dl.track.artist}
+                      </button>
                     </div>
                   </div>
                   <span class="row-album">{formatBytes(dl.fileSize)}</span>
                   <div class="row-actions">
                     <span class="row-dur">{formatTime(dl.track.durationSec)}</span>
-                    <button
-                      class="mini-act"
-                      title="İndirilenlerden Sil"
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteDownload(dl.track.id);
-                      }}
-                    >
+                    <button class="mini-act" title="Sil" onclick={(e) => { e.stopPropagation(); handleDeleteDownload(dl.track.id); }}>
                       <Trash2 size={15} />
                     </button>
                   </div>
@@ -1587,18 +1922,31 @@
             {#if view.thumbnail}
               <img src={view.thumbnail} alt="" class="hero-art" />
             {:else}
-              <div class="hero-art liked-hero"><Music size={44} /></div>
+              <div class="hero-art liked-hero">
+                {#if view.kind === "album"}<Disc3 size={46} />{:else}<Music size={44} />{/if}
+              </div>
             {/if}
             <div class="hero-info">
-              <span class="hero-tag">ÇALMA LİSTESİ</span>
+              <span class="hero-tag">{view.kind === "album" ? "ALBÜM" : "ÇALMA LİSTESİ"}</span>
               <h1>{view.name}</h1>
-              <p>{activePlaylistTracks.length} şarkı</p>
+              <p class="hero-meta-row">
+                {#if view.artistName}
+                  <button
+                    class="artist-link strong-artist"
+                    onclick={() =>
+                      view.type === "playlist" &&
+                      openArtistFromTrack({ artist: view.artistName!, artistId: view.artistId })}
+                  >
+                    {view.artistName}
+                  </button>
+                  <span>•</span>
+                {/if}
+                {#if view.year}<span>{view.year} •</span>{/if}
+                <span>{activePlaylistTracks.length} şarkı</span>
+              </p>
               <div class="hero-btns">
                 {#if activePlaylistTracks.length > 0}
-                  <button
-                    class="primary-play"
-                    onclick={() => playTrack(activePlaylistTracks[0], activePlaylistTracks, 0)}
-                  >
+                  <button class="primary-play" onclick={() => playTrack(activePlaylistTracks[0], activePlaylistTracks, 0)}>
                     <Play size={18} fill="currentColor" /> Çal
                   </button>
                 {/if}
@@ -1609,12 +1957,12 @@
                       if (view.type === "playlist") {
                         await api.deletePlaylist(view.id);
                         playlists = await api.getPlaylists();
-                        view = { type: "home" };
+                        navigate({ type: isMobile ? "library" : "home" });
                         showToast("Çalma listesi silindi");
                       }
                     }}
                   >
-                    <Trash2 size={15} /> Listeyi Sil
+                    <Trash2 size={15} /> Sil
                   </button>
                 {/if}
               </div>
@@ -1642,35 +1990,21 @@
                     <img src={track.thumbnail} alt="" class="row-art" loading="lazy" />
                     <div class="track-text">
                       <div class="truncate row-title">{track.title}</div>
-                      <div class="truncate row-artist">{track.artist}</div>
+                      <button class="truncate row-artist artist-link" onclick={(e) => { e.stopPropagation(); openArtistFromTrack(track); }}>
+                        {track.artist}
+                      </button>
                     </div>
                   </div>
                   <span class="truncate row-album">{track.album || "—"}</span>
                   <div class="row-actions">
-                    <button
-                      class="mini-act"
-                      class:done={downloadedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleDownloadTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:done={downloadedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(track); }}>
                       {#if downloadedSet.has(track.id)}<Check size={15} />{:else}<Download size={15} />{/if}
                     </button>
-                    <button
-                      class="mini-act"
-                      class:liked={likedSet.has(track.id)}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        toggleLikeTrack(track);
-                      }}
-                    >
+                    <button class="mini-act" class:liked={likedSet.has(track.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(track); }}>
                       <Heart size={15} fill={likedSet.has(track.id) ? "currentColor" : "none"} />
                     </button>
                     <span class="row-dur">{formatTime(track.durationSec)}</span>
-                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}>
-                      <MoreHorizontal size={16} />
-                    </button>
+                    <button class="mini-act" onclick={(e) => openContextMenu(e, track)}><MoreHorizontal size={16} /></button>
                   </div>
                 </div>
               {/each}
@@ -1681,7 +2015,6 @@
         <div class="page settings-page ambient-top">
           <h1 class="page-title">Ayarlar</h1>
 
-          <!-- Görünüm -->
           <div class="setting-card">
             <h3>Görünüm ve Tema</h3>
             <div class="preset-row">
@@ -1701,24 +2034,15 @@
             <div class="color-inputs">
               <label>
                 Arka Plan
-                <input
-                  type="color"
-                  value={settings.bgColor}
-                  oninput={(e) => saveSettingsNow({ ...settings, bgColor: (e.target as HTMLInputElement).value })}
-                />
+                <input type="color" value={settings.bgColor} oninput={(e) => saveSettingsNow({ ...settings, bgColor: (e.target as HTMLInputElement).value })} />
               </label>
               <label>
                 Vurgu Rengi
-                <input
-                  type="color"
-                  value={settings.accentColor}
-                  oninput={(e) => saveSettingsNow({ ...settings, accentColor: (e.target as HTMLInputElement).value })}
-                />
+                <input type="color" value={settings.accentColor} oninput={(e) => saveSettingsNow({ ...settings, accentColor: (e.target as HTMLInputElement).value })} />
               </label>
             </div>
           </div>
 
-          <!-- Ses & İnternet -->
           <div class="setting-card">
             <h3>Ses Kalitesi ve İnternet Tasarrufu</h3>
             <div class="setting-row">
@@ -1732,11 +2056,7 @@
                   { id: "normal", label: "Normal" },
                   { id: "high", label: "Yüksek" },
                 ] as q}
-                  <button
-                    class="seg-btn"
-                    class:active={settings.audioQuality === q.id}
-                    onclick={() => saveSettingsNow({ ...settings, audioQuality: q.id })}
-                  >
+                  <button class="seg-btn" class:active={settings.audioQuality === q.id} onclick={() => saveSettingsNow({ ...settings, audioQuality: q.id })}>
                     {q.label}
                   </button>
                 {/each}
@@ -1747,16 +2067,10 @@
                 <div class="s-label">Görsel Veri Tasarrufu</div>
                 <div class="s-sub">Albüm kapaklarını daha hafif boyutta indirir</div>
               </div>
-              <input
-                type="checkbox"
-                class="toggle"
-                checked={settings.dataSaver}
-                onchange={(e) => saveSettingsNow({ ...settings, dataSaver: (e.target as HTMLInputElement).checked })}
-              />
+              <input type="checkbox" class="toggle" checked={settings.dataSaver} onchange={(e) => saveSettingsNow({ ...settings, dataSaver: (e.target as HTMLInputElement).checked })} />
             </div>
           </div>
 
-          <!-- Ekolayzer -->
           <div class="setting-card">
             <div class="eq-head">
               <h3>5 Bant Ekolayzer</h3>
@@ -1777,12 +2091,7 @@
                   class:selected={settings.eqPreset === key}
                   onclick={() => {
                     initEqualizer();
-                    saveSettingsNow({
-                      ...settings,
-                      eqEnabled: true,
-                      eqPreset: key,
-                      eqBands: [...preset.bands],
-                    });
+                    saveSettingsNow({ ...settings, eqEnabled: true, eqPreset: key, eqBands: [...preset.bands] });
                   }}
                 >
                   {preset.label}
@@ -1813,12 +2122,11 @@
             </div>
           </div>
 
-          <!-- Güncelleme Yöneticisi -->
           <div class="setting-card">
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v3.6.0</div>
+                <div class="s-label">Chester Music v3.7.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
@@ -1833,66 +2141,52 @@
                 </button>
                 {#if updateInfo?.hasUpdate}
                   <button class="accent-btn" onclick={handleInstallUpdate} disabled={installingUpdate}>
-                    {installingUpdate ? "İndiriliyor..." : "İndir ve Kur"}
+                    {installingUpdate ? "İndiriliyor..." : isMobile ? "İndir" : "İndir ve Kur"}
                   </button>
                 {/if}
               </div>
             </div>
           </div>
 
-          <!-- Discord & Sistem -->
-          <div class="setting-card">
-            <h3>Discord ve Sistem</h3>
-            <div class="setting-row">
-              <div>
-                <div class="s-label">Bilgisayar açıldığında otomatik başlat</div>
-                <div class="s-sub">Windows başlangıcında Chester Music'i otomatik açar</div>
+          <!-- DESKTOP-ONLY SETTINGS (Hidden on Android / iOS!) -->
+          {#if !isMobile}
+            <div class="setting-card">
+              <h3>Discord ve Sistem</h3>
+              <div class="setting-row">
+                <div>
+                  <div class="s-label">Bilgisayar açıldığında otomatik başlat</div>
+                  <div class="s-sub">Sistem başlangıcında Chester Music'i otomatik açar</div>
+                </div>
+                <input type="checkbox" class="toggle" checked={settings.autoStart} onchange={(e) => toggleAutoStart((e.target as HTMLInputElement).checked)} />
               </div>
-              <input
-                type="checkbox"
-                class="toggle"
-                checked={settings.autoStart}
-                onchange={(e) => toggleAutoStart((e.target as HTMLInputElement).checked)}
-              />
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="s-label">Discord'da Etkinliği Göster</div>
-                <div class="s-sub">Dinlediğin şarkıyı Discord profilinde gösterir</div>
+              <div class="setting-row">
+                <div>
+                  <div class="s-label">Discord'da Etkinliği Göster</div>
+                  <div class="s-sub">Dinlediğin şarkıyı Discord profilinde gösterir</div>
+                </div>
+                <input type="checkbox" class="toggle" checked={settings.discordRpc} onchange={(e) => saveSettingsNow({ ...settings, discordRpc: (e.target as HTMLInputElement).checked })} />
               </div>
-              <input
-                type="checkbox"
-                class="toggle"
-                checked={settings.discordRpc}
-                onchange={(e) => saveSettingsNow({ ...settings, discordRpc: (e.target as HTMLInputElement).checked })}
-              />
-            </div>
-            <div class="setting-row">
-              <div>
-                <div class="s-label">Kapatınca Sistem Tepsisine Küçült</div>
-                <div class="s-sub">Arka planda çalmaya devam eder</div>
+              <div class="setting-row">
+                <div>
+                  <div class="s-label">Kapatınca Sistem Tepsisine Küçült</div>
+                  <div class="s-sub">Arka planda çalmaya devam eder</div>
+                </div>
+                <input type="checkbox" class="toggle" checked={settings.minimizeToTray} onchange={(e) => saveSettingsNow({ ...settings, minimizeToTray: (e.target as HTMLInputElement).checked })} />
               </div>
-              <input
-                type="checkbox"
-                class="toggle"
-                checked={settings.minimizeToTray}
-                onchange={(e) =>
-                  saveSettingsNow({ ...settings, minimizeToTray: (e.target as HTMLInputElement).checked })}
-              />
             </div>
-          </div>
+          {/if}
         </div>
       {/if}
     </main>
 
-    <!-- RIGHT PANEL -->
-    {#if rightPanel !== "none"}
+    <!-- RIGHT PANEL (Desktop) -->
+    {#if rightPanel !== "none" && !isMobile}
       <aside class="right-panel">
         <div class="rp-header">
           <span>{rightPanel === "queue" ? `Sıra (${queue.length})` : "Şarkı Sözleri"}</span>
           <div class="rp-head-btns">
             {#if rightPanel === "queue" && queue.length > 0}
-              <button class="clear-q" onclick={() => { queue = currentTrack ? [currentTrack] : []; queueIndex = currentTrack ? 0 : -1; }}>
+              <button class="clear-q" onclick={() => { queue = currentTrack ? [currentTrack] : []; queueIndex = currentTrack ? 0 : -1; userQueuedCount = 0; }}>
                 Temizle
               </button>
             {/if}
@@ -1912,15 +2206,9 @@
                   </div>
                 </button>
                 <div class="rp-controls">
-                  {#if i > 0}
-                    <button class="rp-del" onclick={() => moveQueueItem(i, i - 1)} title="Yukarı">↑</button>
-                  {/if}
-                  {#if i < queue.length - 1}
-                    <button class="rp-del" onclick={() => moveQueueItem(i, i + 1)} title="Aşağı">↓</button>
-                  {/if}
-                  <button class="rp-del" onclick={() => removeFromQueue(i)} title="Sıradan çıkar">
-                    <X size={13} />
-                  </button>
+                  {#if i > 0}<button class="rp-del" onclick={() => moveQueueItem(i, i - 1)} title="Yukarı">↑</button>{/if}
+                  {#if i < queue.length - 1}<button class="rp-del" onclick={() => moveQueueItem(i, i + 1)} title="Aşağı">↓</button>{/if}
+                  <button class="rp-del" onclick={() => removeFromQueue(i)} title="Sıradan çıkar"><X size={13} /></button>
                 </div>
               </div>
             {/each}
@@ -1932,12 +2220,7 @@
             {:else if parsedSyncedLyrics.length > 0}
               <div class="synced-list">
                 {#each parsedSyncedLyrics as line, idx}
-                  <button
-                    class="lyric-line"
-                    class:active={idx === activeLyricIdx}
-                    class:past={idx < activeLyricIdx}
-                    onclick={() => (audioEl.currentTime = line.time)}
-                  >
+                  <button class="lyric-line" class:active={idx === activeLyricIdx} class:past={idx < activeLyricIdx} onclick={() => (audioEl.currentTime = line.time)}>
                     {line.text}
                   </button>
                 {/each}
@@ -1954,12 +2237,22 @@
   </div>
 
   <!-- BOTTOM PLAYER BAR -->
-  <footer class="player-bar">
+  <footer
+    class="player-bar"
+    onclick={() => {
+      if (isMobile && currentTrack) {
+        nowPlayingExpanded = true;
+        npTab = "cover";
+        loadLyrics(currentTrack);
+      }
+    }}
+  >
     <div class="pb-left">
       {#if currentTrack}
         <button
           class="pb-art-btn"
-          onclick={() => {
+          onclick={(e) => {
+            e.stopPropagation();
             nowPlayingExpanded = !nowPlayingExpanded;
             if (nowPlayingExpanded && currentTrack) loadLyrics(currentTrack);
           }}
@@ -1969,37 +2262,44 @@
         </button>
         <div class="pb-info">
           <div class="truncate pb-title">{currentTrack.title}</div>
-          <div class="truncate pb-artist">{currentTrack.artist}</div>
+          <button
+            class="truncate pb-artist artist-link"
+            onclick={(e) => {
+              e.stopPropagation();
+              openArtistFromTrack(currentTrack!);
+            }}
+          >
+            {currentTrack.artist}
+          </button>
         </div>
-        <button class="mini-act" class:liked={likedSet.has(currentTrack.id)} onclick={() => toggleLikeTrack(currentTrack!)}>
-          <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
-        </button>
-        <button class="mini-act" class:done={downloadedSet.has(currentTrack.id)} onclick={() => handleDownloadTrack(currentTrack!)} title="İndir">
-          {#if downloadedSet.has(currentTrack.id)}<Check size={16} />{:else}<Download size={16} />{/if}
-        </button>
+        {#if !isMobile}
+          <button class="mini-act" class:liked={likedSet.has(currentTrack.id)} onclick={(e) => { e.stopPropagation(); toggleLikeTrack(currentTrack!); }}>
+            <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
+          </button>
+          <button class="mini-act" class:done={downloadedSet.has(currentTrack.id)} onclick={(e) => { e.stopPropagation(); handleDownloadTrack(currentTrack!); }} title="İndir">
+            {#if downloadedSet.has(currentTrack.id)}<Check size={16} />{:else}<Download size={16} />{/if}
+          </button>
+        {/if}
       {:else}
         <div class="pb-empty">Bir şarkı seç ve dinlemeye başla</div>
       {/if}
     </div>
 
-    <div class="pb-center">
+    <div class="pb-center" onclick={(e) => e.stopPropagation()}>
       <div class="pb-controls">
-        <button class="ctrl-btn" class:active={shuffle} onclick={() => (shuffle = !shuffle)} title="Karıştır">
-          <Shuffle size={16} />
-        </button>
+        {#if !isMobile}
+          <button class="ctrl-btn" class:active={shuffle} onclick={() => (shuffle = !shuffle)} title="Karıştır"><Shuffle size={16} /></button>
+        {/if}
         <button class="ctrl-btn" onclick={playPrev} title="Önceki"><SkipBack size={18} fill="currentColor" /></button>
         <button class="play-circle" onclick={togglePlay} title="Oynat / Duraklat">
           {#if isPlaying}<Pause size={18} fill="currentColor" />{:else}<Play size={18} fill="currentColor" />{/if}
         </button>
         <button class="ctrl-btn" onclick={playNext} title="Sonraki"><SkipForward size={18} fill="currentColor" /></button>
-        <button
-          class="ctrl-btn"
-          class:active={repeat !== "off"}
-          onclick={() => (repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off")}
-          title="Tekrarla"
-        >
-          {#if repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
-        </button>
+        {#if !isMobile}
+          <button class="ctrl-btn" class:active={repeat !== "off"} onclick={() => (repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off")} title="Tekrarla">
+            {#if repeat === "one"}<Repeat1 size={16} />{:else}<Repeat size={16} />{/if}
+          </button>
+        {/if}
       </div>
 
       <div class="progress-row">
@@ -2021,13 +2321,8 @@
       </div>
     </div>
 
-    <div class="pb-right">
-      <button
-        class="ctrl-btn"
-        class:active={settings.eqEnabled}
-        onclick={() => (view = { type: "settings" })}
-        title="Ekolayzer"
-      >
+    <div class="pb-right" onclick={(e) => e.stopPropagation()}>
+      <button class="ctrl-btn" class:active={settings.eqEnabled} onclick={() => navigate({ type: "settings" })} title="Ekolayzer">
         <Sliders size={16} />
       </button>
       <button
@@ -2041,22 +2336,11 @@
       >
         <Mic2 size={17} />
       </button>
-      <button
-        class="ctrl-btn queue-btn"
-        class:active={rightPanel === "queue"}
-        onclick={() => (rightPanel = rightPanel === "queue" ? "none" : "queue")}
-        title="Sıra"
-      >
+      <button class="ctrl-btn queue-btn" class:active={rightPanel === "queue"} onclick={() => (rightPanel = rightPanel === "queue" ? "none" : "queue")} title="Sıra">
         <ListMusic size={17} />
         {#if queue.length > 0}<span class="q-badge">{queue.length}</span>{/if}
       </button>
-      <button
-        class="ctrl-btn"
-        onclick={() => {
-          muted = !muted;
-          audioEl.volume = muted ? 0 : volume;
-        }}
-      >
+      <button class="ctrl-btn" onclick={() => { muted = !muted; audioEl.volume = muted ? 0 : volume; }}>
         {#if muted || volume === 0}<VolumeX size={17} />{:else}<Volume2 size={17} />{/if}
       </button>
       <input
@@ -2087,58 +2371,133 @@
     </div>
   </footer>
 
-  <!-- MOBILE BOTTOM NAV (visible only on phones / Android) -->
-  <nav class="mobile-nav">
-    <button class:active={view.type === "home"} onclick={() => (view = { type: "home" })}>
-      <Home size={20} /><span>Ana Sayfa</span>
-    </button>
-    <button class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
-      <TrendingUp size={20} /><span>Top 50</span>
-    </button>
-    <button class:active={view.type === "liked"} onclick={() => (view = { type: "liked" })}>
-      <Heart size={20} /><span>Beğenilen</span>
-    </button>
-    <button class:active={view.type === "downloads"} onclick={() => (view = { type: "downloads" })}>
-      <HardDriveDownload size={20} /><span>İndirilen</span>
-    </button>
-    <button class:active={view.type === "settings"} onclick={() => (view = { type: "settings" })}>
-      <Settings size={20} /><span>Ayarlar</span>
-    </button>
-  </nav>
+  <!-- MOBILE BOTTOM NAV (Android & iOS) -->
+  {#if isMobile}
+    <nav class="mobile-nav">
+      <button class:active={view.type === "home"} onclick={() => navigate({ type: "home" })}>
+        <Home size={20} /><span>Ana Sayfa</span>
+      </button>
+      <button class:active={view.type === "discover"} onclick={() => openDiscover("top50")}>
+        <TrendingUp size={20} /><span>Top 50</span>
+      </button>
+      <button class:active={view.type === "library" || view.type === "liked" || view.type === "playlist"} onclick={() => navigate({ type: "library" })}>
+        <Library size={20} /><span>Kitaplık</span>
+      </button>
+      <button class:active={view.type === "downloads"} onclick={() => navigate({ type: "downloads" })}>
+        <HardDriveDownload size={20} /><span>İndirilen</span>
+      </button>
+      <button class:active={view.type === "settings"} onclick={() => navigate({ type: "settings" })}>
+        <Settings size={20} /><span>Ayarlar</span>
+      </button>
+    </nav>
+  {/if}
 </div>
 
-<!-- FULL-SCREEN NOW PLAYING + SYNCED LYRICS -->
+<!-- FULL-SCREEN NOW PLAYING (Desktop + Rich Mobile Touch Player!) -->
 {#if nowPlayingExpanded && currentTrack}
-  <div class="np-overlay">
-    <button class="np-close" onclick={() => (nowPlayingExpanded = false)}><X size={20} /></button>
-    <div class="np-grid">
-      <div class="np-left">
-        <img src={currentTrack.thumbnail} alt="" class="np-art" />
-        <h2 class="np-title">{currentTrack.title}</h2>
-        <p class="np-artist">{currentTrack.artist}</p>
-      </div>
-      <div class="np-lyrics">
-        {#if lyricsLoading}
-          <div class="muted-state">Şarkı sözleri aranıyor...</div>
-        {:else if parsedSyncedLyrics.length > 0}
-          <div class="synced-list large">
-            {#each parsedSyncedLyrics as line, idx}
-              <button
-                class="lyric-line"
-                class:active={idx === activeLyricIdx}
-                class:past={idx < activeLyricIdx}
-                onclick={() => (audioEl.currentTime = line.time)}
-              >
-                {line.text}
+  <div class="np-overlay" class:mobile-np={isMobile}>
+    <div class="np-topbar">
+      {#if isMobile}
+        <div class="np-tabs">
+          <button class:active={npTab === "cover"} onclick={() => (npTab = "cover")}>Şimdi Çalıyor</button>
+          <button class:active={npTab === "lyrics"} onclick={() => { npTab = "lyrics"; loadLyrics(currentTrack!); }}>Sözler</button>
+          <button class:active={npTab === "queue"} onclick={() => (npTab = "queue")}>Sıra ({queue.length})</button>
+        </div>
+      {:else}
+        <span class="hero-tag">ŞİMDİ ÇALIYOR</span>
+      {/if}
+      <button class="np-close" onclick={() => (nowPlayingExpanded = false)}><X size={20} /></button>
+    </div>
+
+    <div class="np-grid" class:mobile-np={isMobile}>
+      {#if !isMobile || npTab === "cover"}
+        <div class="np-left">
+          <img src={currentTrack.thumbnail} alt="" class="np-art" />
+          <h2 class="np-title">{currentTrack.title}</h2>
+          <button class="np-artist artist-link" onclick={() => openArtistFromTrack(currentTrack!)}>
+            {currentTrack.artist}
+          </button>
+
+          {#if isMobile}
+            <div class="np-mobile-controls">
+              <div class="progress-row" style="display:flex;max-width:100%">
+                <span class="time">{formatTime(currentTime)}</span>
+                <input
+                  type="range"
+                  class="seek-bar"
+                  min="0"
+                  max={duration || 1}
+                  step="0.5"
+                  value={currentTime}
+                  oninput={(e) => {
+                    const v = parseFloat((e.target as HTMLInputElement).value);
+                    audioEl.currentTime = v;
+                    currentTime = v;
+                  }}
+                />
+                <span class="time">{formatTime(duration)}</span>
+              </div>
+              <div class="np-btns">
+                <button class="ctrl-btn" class:active={shuffle} onclick={() => (shuffle = !shuffle)}><Shuffle size={20} /></button>
+                <button class="ctrl-btn" onclick={playPrev}><SkipBack size={26} fill="currentColor" /></button>
+                <button class="play-circle big-play" onclick={togglePlay}>
+                  {#if isPlaying}<Pause size={26} fill="currentColor" />{:else}<Play size={26} fill="currentColor" />{/if}
+                </button>
+                <button class="ctrl-btn" onclick={playNext}><SkipForward size={26} fill="currentColor" /></button>
+                <button class="ctrl-btn" class:active={repeat !== "off"} onclick={() => (repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off")}>
+                  {#if repeat === "one"}<Repeat1 size={20} />{:else}<Repeat size={20} />{/if}
+                </button>
+              </div>
+              <div class="np-extra-acts">
+                <button class="ghost-btn" onclick={() => toggleLikeTrack(currentTrack!)}>
+                  <Heart size={16} fill={likedSet.has(currentTrack.id) ? "currentColor" : "none"} />
+                  {likedSet.has(currentTrack.id) ? "Beğenildi" : "Beğen"}
+                </button>
+                <button class="ghost-btn" onclick={() => handleDownloadTrack(currentTrack!)}>
+                  {#if downloadedSet.has(currentTrack.id)}<Check size={16} /> İndirildi{:else}<Download size={16} /> İndir{/if}
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if !isMobile || npTab === "lyrics"}
+        <div class="np-lyrics">
+          {#if lyricsLoading}
+            <div class="muted-state">Şarkı sözleri aranıyor...</div>
+          {:else if parsedSyncedLyrics.length > 0}
+            <div class="synced-list large">
+              {#each parsedSyncedLyrics as line, idx}
+                <button class="lyric-line" class:active={idx === activeLyricIdx} class:past={idx < activeLyricIdx} onclick={() => (audioEl.currentTime = line.time)}>
+                  {line.text}
+                </button>
+              {/each}
+            </div>
+          {:else if lyrics?.plain}
+            <pre class="lyrics-text">{lyrics.plain}</pre>
+          {:else}
+            <div class="muted-state">Bu şarkı için söz bulunamadı.</div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if isMobile && npTab === "queue"}
+        <div class="np-lyrics">
+          {#each queue as track, i}
+            <div class="rp-track" class:active={i === queueIndex}>
+              <button class="rp-track-btn" onclick={() => playTrack(track, queue, i, true)}>
+                <img src={track.thumbnail} alt="" class="rp-art" />
+                <div class="rp-meta">
+                  <div class="truncate rp-title">{track.title}</div>
+                  <div class="truncate rp-artist">{track.artist}</div>
+                </div>
               </button>
-            {/each}
-          </div>
-        {:else if lyrics?.plain}
-          <pre class="lyrics-text">{lyrics.plain}</pre>
-        {:else}
-          <div class="muted-state">Bu şarkı için söz bulunamadı.</div>
-        {/if}
-      </div>
+              <button class="rp-del" onclick={() => removeFromQueue(i)}><X size={15} /></button>
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
@@ -2149,8 +2508,9 @@
     <button onclick={() => { playTrack(ctxMenu!.track); ctxMenu = null; }}>Hemen Çal</button>
     <button onclick={() => { addToQueue(ctxMenu!.track, true); ctxMenu = null; }}>Sonraki Çal</button>
     <button onclick={() => { addToQueue(ctxMenu!.track, false); ctxMenu = null; }}>Sıraya Ekle</button>
+    <button onclick={() => { openArtistFromTrack(ctxMenu!.track); ctxMenu = null; }}>Sanatçıya Git</button>
     <button onclick={() => { handleDownloadTrack(ctxMenu!.track); ctxMenu = null; }}>
-      {downloadedSet.has(ctxMenu.track.id) ? "İndirildi (Çevrimdışı)" : "İndir (Çevrimdışı)"}
+      {downloadedSet.has(ctxMenu.track.id) ? "İndirildi" : "İndir (Çevrimdışı)"}
     </button>
     <button onclick={() => { toggleLikeTrack(ctxMenu!.track); ctxMenu = null; }}>
       {likedSet.has(ctxMenu.track.id) ? "Beğeniyi Kaldır" : "Beğenilenlere Ekle"}
@@ -2184,11 +2544,7 @@
       <div class="modal-sec">
         <div class="m-label">YouTube veya Spotify Linkinden İçe Aktar</div>
         <div class="m-row">
-          <input
-            type="text"
-            placeholder="https://open.spotify.com/playlist/... veya youtube.com/playlist?list=..."
-            bind:value={importUrl}
-          />
+          <input type="text" placeholder="https://open.spotify.com/playlist/... veya youtube.com/playlist?list=..." bind:value={importUrl} />
           <button class="accent-btn" disabled={importLoading} onclick={handleImportPlaylist}>
             {importLoading ? "Aktarılıyor..." : "İçe Aktar"}
           </button>
@@ -2206,16 +2562,16 @@
   </div>
 {/if}
 
-<!-- DEVICE LINK QR MODAL -->
-{#if showDeviceModal}
+<!-- DEVICE LINK QR MODAL (Desktop only) -->
+{#if showDeviceModal && !isMobile}
   <div class="modal-backdrop" onclick={() => (showDeviceModal = false)}>
     <div class="modal qr-modal" onclick={(e) => e.stopPropagation()}>
       <div class="modal-head">
-        <h3>Mobil ile Eşleştir</h3>
+        <h3>Mobil Kumanda</h3>
         <button class="icon-btn small" onclick={() => (showDeviceModal = false)}><X size={16} /></button>
       </div>
       {#if deviceInfo}
-        <p class="qr-desc">Telefonundan kamerayla QR kodu okut — aynı Wi-Fi üzerinden anında kontrol et.</p>
+        <p class="qr-desc">Telefonundan kamerayla QR kodu okut — aynı Wi-Fi üzerinden PC'deki müziği kontrol et.</p>
         <div class="qr-box">{@html deviceInfo.qrSvg}</div>
         <div class="qr-url">{deviceInfo.url}</div>
         <div class="qr-status">Bağlı cihaz: {deviceInfo.connectedClients}</div>
@@ -2227,30 +2583,31 @@
 {/if}
 
 {#if toast}
-  <div class="toast">{toast}</div>
+  <div class="toast" class:mobile-toast={isMobile}>{toast}</div>
 {/if}
 
 <style>
   .shell { display: flex; flex-direction: column; height: 100vh; background: var(--bg); }
   .topbar {
     height: 52px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); gap: 12px; flex-shrink: 0;
+    padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); gap: 10px; flex-shrink: 0;
   }
-  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; }
+  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 4px; }
   .search-wrap {
     flex: 1; max-width: 480px; display: flex; align-items: center;
     background: var(--surface-2); border: 1px solid var(--border); border-radius: 99px;
     padding: 0 14px; height: 36px; gap: 8px; color: var(--text-muted);
   }
   .search-wrap:focus-within { border-color: var(--accent); color: var(--text); }
-  .search-wrap input { flex: 1; background: transparent; border: none; outline: none; font-size: 13.5px; color: var(--text); }
+  .search-wrap input { flex: 1; background: transparent; border: none; outline: none; font-size: 13.5px; color: var(--text); min-width: 0; }
   .clear-btn { color: var(--text-muted); display: flex; }
 
   .icon-btn {
     width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center;
     justify-content: center; color: var(--text-muted); transition: background 0.12s, color 0.12s;
   }
-  .icon-btn:hover, .icon-btn.active { background: var(--surface-2); color: var(--text); }
+  .icon-btn:disabled { opacity: 0.32; cursor: default; }
+  .icon-btn:not(:disabled):hover, .icon-btn.active { background: var(--surface-2); color: var(--text); }
   .icon-btn.small { width: 28px; height: 28px; }
 
   .update-pill {
@@ -2275,19 +2632,13 @@
   .brand-name { font-weight: 700; font-size: 15.5px; letter-spacing: -0.02em; }
 
   .nav-list { display: flex; flex-direction: column; gap: 4px; width: 100%; }
-  .nav-item {
-    display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 8px;
-    color: var(--text-muted); font-weight: 500; width: 100%;
-  }
+  .nav-item { display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 8px; color: var(--text-muted); font-weight: 500; width: 100%; }
   .nav-item:hover { background: var(--surface-2); color: var(--text); }
   .nav-item.active { background: var(--accent-dim); color: var(--accent); }
   .nav-item .count { margin-left: auto; font-size: 11.5px; opacity: 0.75; }
 
   .sidebar-divider { height: 1px; background: var(--border); margin: 12px 4px; width: calc(100% - 8px); }
-  .lib-header {
-    display: flex; align-items: center; justify-content: space-between; padding: 0 8px 8px;
-    font-size: 11.5px; font-weight: 600; color: var(--text-subtle); text-transform: uppercase; letter-spacing: 0.05em; width: 100%;
-  }
+  .lib-header { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 8px; font-size: 11.5px; font-weight: 600; color: var(--text-subtle); text-transform: uppercase; letter-spacing: 0.05em; width: 100%; }
   .playlist-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; width: 100%; }
   .pl-item { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; text-align: left; width: 100%; }
   .pl-item:hover { background: var(--surface-2); }
@@ -2300,22 +2651,17 @@
 
   .main-view { flex: 1; overflow-y: auto; min-width: 0; }
   .page { padding: 24px 28px 44px; max-width: 1360px; min-height: 100%; }
-  .ambient-top {
-    background: radial-gradient(ellipse 80% 240px at 20% 0%, var(--accent-dim), transparent 72%);
-  }
+  .ambient-top { background: radial-gradient(ellipse 80% 240px at 20% 0%, var(--accent-dim), transparent 72%); }
   .home-header { display: flex; flex-direction: column; gap: 14px; margin-bottom: 22px; }
   .greeting, .page-title { font-size: 28px; font-weight: 800; letter-spacing: -0.025em; }
   .mood-bar { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 8px; padding-bottom: 4px; }
-  .mood-chip {
-    padding: 6px 14px; border-radius: 99px; background: var(--surface-2); white-space: nowrap; flex-shrink: 0;
-    border: 1px solid var(--border); font-size: 13px; color: var(--text-muted); font-weight: 500;
-  }
+  .mood-chip { padding: 6px 14px; border-radius: 99px; background: var(--surface-2); white-space: nowrap; flex-shrink: 0; border: 1px solid var(--border); font-size: 13px; color: var(--text-muted); font-weight: 500; }
   .mood-chip:hover { background: var(--surface-hover); color: var(--text); }
   .mood-chip.active { background: var(--accent); color: #0a0b0d; font-weight: 700; border-color: var(--accent); }
 
   .mood-banner {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    padding: 20px 24px; border-radius: 14px; margin-bottom: 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 24px;
+    border-radius: 14px; margin-bottom: 24px; flex-wrap: wrap;
     background: linear-gradient(120deg, color-mix(in srgb, var(--mood-tint) 22%, var(--surface)), var(--surface));
     border: 1px solid var(--border);
   }
@@ -2323,63 +2669,61 @@
   .mood-banner p { font-size: 13.5px; color: var(--text-muted); }
 
   .mood-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 10px; }
-  .mood-tile {
-    display: flex; align-items: stretch; text-align: left; overflow: hidden;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-    transition: background 0.14s, transform 0.14s;
-  }
+  .mood-tile { display: flex; align-items: stretch; text-align: left; overflow: hidden; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; transition: background 0.14s, transform 0.14s; }
   .mood-tile:hover { background: var(--surface-hover); transform: translateY(-1px); }
   .tile-bar { width: 5px; background: var(--tile-tint); flex-shrink: 0; }
   .tile-body { padding: 12px 14px; min-width: 0; }
   .tile-title { font-weight: 700; font-size: 14px; margin-bottom: 3px; }
   .tile-desc { font-size: 12px; color: var(--text-muted); }
 
-  .shelf-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .shelf-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 12px; }
   .shelf-head h2 { margin-bottom: 0; }
   .see-all { font-size: 12.5px; font-weight: 600; color: var(--accent); padding: 4px 8px; border-radius: 6px; }
   .see-all:hover { background: var(--accent-dim); }
-  .rank-pill {
-    position: absolute; left: 8px; top: 8px; background: rgba(10, 11, 13, 0.82);
-    color: var(--accent); font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 6px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+  .rank-pill, .kind-pill {
+    position: absolute; left: 8px; top: 8px; background: rgba(10, 11, 13, 0.84);
+    color: var(--accent); font-size: 10.5px; font-weight: 800; padding: 2px 7px; border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.12); letter-spacing: 0.04em;
   }
 
-  .quick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-bottom: 30px; }
-  .quick-card {
-    display: flex; align-items: center; gap: 12px; background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border); border-radius: 10px; overflow: hidden; padding-right: 12px;
-    cursor: pointer; transition: background 0.14s, transform 0.14s;
+  .top-res-grid { margin-bottom: 24px; }
+  .top-result-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px 20px; max-width: 420px; cursor: pointer; transition: background 0.14s;
   }
+  .top-result-card:hover { background: var(--surface-hover); }
+  .top-res-img { width: 88px; height: 88px; border-radius: 10px; object-fit: cover; margin: 10px 0; display: block; }
+  .top-result-card h2 { font-size: 22px; font-weight: 800; margin-bottom: 4px; }
+  .top-result-card p { font-size: 13px; color: var(--text-muted); }
+
+  .quick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-bottom: 28px; }
+  .quick-card { display: flex; align-items: center; gap: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; padding-right: 12px; cursor: pointer; text-align: left; transition: background 0.14s, transform 0.14s; }
   .quick-card:hover { background: var(--surface-hover); transform: translateY(-1px); }
   .quick-img { width: 56px; height: 56px; object-fit: cover; flex-shrink: 0; }
   .quick-text { flex: 1; min-width: 0; }
   .quick-title { font-weight: 600; font-size: 13.5px; }
   .quick-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
-  .quick-play {
-    width: 36px; height: 36px; border-radius: 50%; background: var(--accent); color: #0a0b0d;
-    display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity 0.12s;
-  }
+  .quick-play { width: 36px; height: 36px; border-radius: 50%; background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity 0.12s; }
   .quick-card:hover .quick-play { opacity: 1; }
 
   .shelf { margin-bottom: 30px; }
   .shelf h2 { font-size: 19px; font-weight: 700; margin-bottom: 14px; letter-spacing: -0.015em; }
-  .card-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(162px, 1fr)); gap: 16px; }
-  .music-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px; cursor: pointer; transition: background 0.15s, transform 0.15s, border-color 0.15s;
-  }
+  .card-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px; }
+  .music-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; cursor: pointer; transition: background 0.15s, transform 0.15s, border-color 0.15s; }
   .music-card:hover { background: var(--surface-hover); transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.12); }
+  .artist-card { text-align: center; }
   .card-art-wrap { position: relative; margin-bottom: 10px; }
   .card-art { width: 100%; aspect-ratio: 1; border-radius: 8px; object-fit: cover; display: block; background: var(--surface-2); }
-  .card-play {
-    position: absolute; right: 8px; bottom: 8px; width: 42px; height: 42px; border-radius: 50%;
-    background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center;
-    opacity: 0; transform: translateY(5px); transition: opacity 0.14s, transform 0.14s;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
-  }
+  .round-art { border-radius: 50% !important; }
+  .card-play { position: absolute; right: 8px; bottom: 8px; width: 42px; height: 42px; border-radius: 50%; background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center; opacity: 0; transform: translateY(5px); transition: opacity 0.14s, transform 0.14s; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5); }
   .music-card:hover .card-play { opacity: 1; transform: translateY(0); }
   .card-title { font-weight: 600; font-size: 13.5px; margin-bottom: 3px; }
-  .card-sub { font-size: 12px; color: var(--text-muted); }
+  .card-sub { font-size: 12px; color: var(--text-muted); text-align: left; max-width: 100%; display: block; }
+  .artist-card .card-sub { text-align: center; }
+
+  .artist-link { color: var(--text-muted); text-align: left; max-width: 100%; display: inline-block; }
+  .artist-link:hover { color: var(--accent); text-decoration: underline; }
+  .strong-artist { color: var(--text); font-weight: 600; }
 
   .hero { display: flex; align-items: flex-end; gap: 22px; margin-bottom: 26px; }
   .hero-art { width: 172px; height: 172px; border-radius: 14px; object-fit: cover; flex-shrink: 0; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); }
@@ -2387,8 +2731,10 @@
   .hero-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); }
   .hero-info h1 { font-size: 34px; font-weight: 800; margin: 4px 0 6px; letter-spacing: -0.02em; }
   .hero-info p { color: var(--text-muted); margin-bottom: 14px; }
-  .hero-btns { display: flex; gap: 10px; }
+  .hero-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .hero-btns { display: flex; gap: 10px; flex-wrap: wrap; }
   .primary-play { display: inline-flex; align-items: center; gap: 8px; background: var(--accent); color: #0a0b0d; font-weight: 700; padding: 10px 24px; border-radius: 99px; }
+  .primary-play.small-btn { padding: 8px 14px; font-size: 13px; }
   .ghost-btn { display: inline-flex; align-items: center; gap: 6px; background: var(--surface-2); border: 1px solid var(--border); padding: 9px 16px; border-radius: 99px; font-size: 13px; }
 
   .track-table { display: flex; flex-direction: column; }
@@ -2401,9 +2747,9 @@
   .idx { color: var(--text-subtle); font-size: 13px; }
   .track-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .row-art { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
-  .track-text { min-width: 0; }
-  .row-title { font-weight: 500; font-size: 14px; }
-  .row-artist { font-size: 12.5px; color: var(--text-muted); }
+  .track-text { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+  .row-title { font-weight: 500; font-size: 14px; max-width: 100%; }
+  .row-artist { font-size: 12.5px; }
   .row-album { font-size: 13px; color: var(--text-muted); }
   .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
   .row-dur { font-size: 12.5px; color: var(--text-subtle); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
@@ -2429,41 +2775,6 @@
   .rp-del { color: var(--text-subtle); padding: 4px; border-radius: 4px; font-size: 12px; }
   .rp-del:hover { color: var(--text); background: var(--surface-hover); }
 
-  .mobile-nav { display: none; }
-
-  @media (max-width: 768px) {
-    .topbar { padding-top: env(safe-area-inset-top, 0px); height: auto; min-height: 54px; }
-    .topbar-left, .win-controls { display: none; }
-    .sidebar { display: none; }
-    .right-panel { position: fixed; inset: 54px 0 132px 0; width: 100%; z-index: 500; }
-    .page { padding: 16px 14px 28px; }
-    .greeting, .page-title { font-size: 22px; }
-    .hero { flex-direction: column; align-items: flex-start; gap: 12px; }
-    .hero-art { width: 120px; height: 120px; }
-    .hero-info h1 { font-size: 24px; }
-    .track-head, .track-row { grid-template-columns: 28px 1fr 112px; }
-    .track-head span:nth-child(3), .row-album { display: none; }
-    .player-bar {
-      height: auto; padding: 8px 12px; grid-template-columns: 1fr auto; gap: 8px;
-    }
-    .pb-right { display: none; }
-    .pb-center { align-items: flex-end; }
-    .progress-row { display: none; }
-    .np-overlay { inset: 0; padding: 20px; }
-    .np-grid { grid-template-columns: 1fr; gap: 20px; }
-    .np-art { width: 200px; height: 200px; }
-    .mobile-nav {
-      display: grid; grid-template-columns: repeat(5, 1fr);
-      background: var(--surface); border-top: 1px solid var(--border);
-      padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
-    }
-    .mobile-nav button {
-      display: flex; flex-direction: column; align-items: center; gap: 3px;
-      color: var(--text-muted); font-size: 10.5px; padding: 4px 0;
-    }
-    .mobile-nav button.active { color: var(--accent); }
-  }
-
   .lyrics-box { flex: 1; overflow-y: auto; padding: 18px; }
   .lyrics-text { white-space: pre-wrap; font-family: inherit; font-size: 14.5px; line-height: 1.75; color: var(--text); }
   .synced-list { display: flex; flex-direction: column; gap: 10px; }
@@ -2479,20 +2790,18 @@
   .pb-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .pb-art-btn { display: flex; border-radius: 8px; overflow: hidden; flex-shrink: 0; }
   .pb-art { width: 50px; height: 50px; object-fit: cover; }
-  .pb-info { min-width: 0; }
-  .pb-title { font-weight: 600; font-size: 13.5px; }
-  .pb-artist { font-size: 12px; color: var(--text-muted); }
+  .pb-info { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+  .pb-title { font-weight: 600; font-size: 13.5px; max-width: 100%; }
+  .pb-artist { font-size: 12px; }
   .pb-empty { font-size: 13px; color: var(--text-subtle); }
 
   .pb-center { display: flex; flex-direction: column; align-items: center; gap: 6px; }
   .pb-controls { display: flex; align-items: center; gap: 14px; }
   .ctrl-btn { color: var(--text-muted); display: flex; align-items: center; justify-content: center; padding: 4px; position: relative; }
   .ctrl-btn:hover, .ctrl-btn.active { color: var(--accent); }
-  .q-badge {
-    position: absolute; top: -4px; right: -6px; background: var(--accent); color: #0a0b0d;
-    font-size: 10px; font-weight: 700; padding: 1px 4px; border-radius: 99px;
-  }
+  .q-badge { position: absolute; top: -4px; right: -6px; background: var(--accent); color: #0a0b0d; font-size: 10px; font-weight: 700; padding: 1px 4px; border-radius: 99px; }
   .play-circle { width: 38px; height: 38px; border-radius: 50%; background: var(--accent); color: #0a0b0d; display: flex; align-items: center; justify-content: center; }
+  .play-circle.big-play { width: 56px; height: 56px; }
   .progress-row { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 520px; }
   .time { font-size: 11px; color: var(--text-subtle); font-variant-numeric: tabular-nums; min-width: 32px; }
   .seek-bar, .vol-bar { accent-color: var(--accent); height: 4px; cursor: pointer; }
@@ -2502,31 +2811,38 @@
 
   .np-overlay {
     position: fixed; inset: 52px 0 78px 0; z-index: 600;
-    background: radial-gradient(circle at 25% 30%, var(--accent-dim), var(--bg) 68%);
-    display: flex; align-items: center; justify-content: center; padding: 36px;
+    background: radial-gradient(circle at 25% 25%, var(--accent-dim), var(--bg) 68%);
+    display: flex; flex-direction: column; padding: 20px 32px 32px;
   }
-  .np-close { position: absolute; top: 18px; right: 22px; color: var(--text-muted); padding: 8px; border-radius: 8px; }
+  .np-topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+  .np-tabs { display: flex; gap: 6px; }
+  .np-tabs button { padding: 6px 12px; border-radius: 99px; font-size: 12.5px; color: var(--text-muted); background: var(--surface-2); }
+  .np-tabs button.active { background: var(--accent); color: #0a0b0d; font-weight: 700; }
+  .np-close { color: var(--text-muted); padding: 8px; border-radius: 8px; }
   .np-close:hover { background: var(--surface-2); color: var(--text); }
-  .np-grid { display: grid; grid-template-columns: 340px 1fr; gap: 48px; width: 100%; max-width: 1040px; height: 100%; align-items: center; }
+  .np-grid { flex: 1; display: grid; grid-template-columns: 340px 1fr; gap: 48px; width: 100%; max-width: 1040px; margin: 0 auto; min-height: 0; align-items: center; }
   .np-left { text-align: center; }
-  .np-art { width: 300px; height: 300px; border-radius: 18px; object-fit: cover; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6); margin-bottom: 18px; }
+  .np-art { width: 290px; height: 290px; border-radius: 18px; object-fit: cover; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6); margin-bottom: 18px; }
   .np-title { font-size: 24px; font-weight: 800; margin-bottom: 6px; }
-  .np-artist { font-size: 15px; color: var(--text-muted); }
-  .np-lyrics { height: 100%; overflow-y: auto; padding: 12px 8px; }
+  .np-artist { font-size: 15px; }
+  .np-lyrics { height: 100%; overflow-y: auto; padding: 12px 4px; }
+  .np-mobile-controls { margin-top: 22px; display: flex; flex-direction: column; gap: 18px; width: 100%; }
+  .np-btns { display: flex; align-items: center; justify-content: center; gap: 22px; }
+  .np-extra-acts { display: flex; justify-content: center; gap: 12px; }
 
   .settings-page { max-width: 760px; }
   .setting-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
   .setting-card h3 { font-size: 14px; font-weight: 700; color: var(--accent); margin-bottom: 14px; }
   .eq-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
   .eq-head h3 { margin-bottom: 0; }
-  .eq-sliders { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-top: 10px; }
+  .eq-sliders { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-top: 10px; }
   .eq-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
   .eq-col input { width: 100%; accent-color: var(--accent); }
   .eq-db { font-size: 11.5px; color: var(--accent); font-weight: 600; }
   .eq-freq { font-size: 11.5px; color: var(--text-muted); }
-  .upd-btns { display: flex; gap: 8px; }
+  .upd-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 
-  .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--border); gap: 12px; }
+  .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--border); gap: 12px; flex-wrap: wrap; }
   .setting-row:first-of-type { border-top: none; padding-top: 0; }
   .s-label { font-weight: 500; font-size: 14px; }
   .s-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
@@ -2542,11 +2858,7 @@
   .seg-btn.active { background: var(--accent); color: #0a0b0d; font-weight: 600; }
   .toggle { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
 
-  .ctx-menu {
-    position: fixed; z-index: 999; background: var(--surface-2); border: 1px solid var(--border);
-    border-radius: 10px; padding: 6px; min-width: 204px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
-    display: flex; flex-direction: column;
-  }
+  .ctx-menu { position: fixed; z-index: 999; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 6px; min-width: 204px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6); display: flex; flex-direction: column; }
   .ctx-menu button { text-align: left; padding: 8px 10px; border-radius: 6px; font-size: 13px; }
   .ctx-menu button:hover { background: var(--surface-hover); color: var(--accent); }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
@@ -2558,7 +2870,7 @@
   .modal-sec { margin-bottom: 16px; }
   .m-label { font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px; }
   .m-row { display: flex; gap: 8px; }
-  .m-row input { flex: 1; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; outline: none; }
+  .m-row input { flex: 1; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; outline: none; min-width: 0; }
   .accent-btn { background: var(--accent); color: #0a0b0d; font-weight: 700; padding: 9px 16px; border-radius: 8px; white-space: nowrap; }
   .err { color: #f87171; font-size: 12px; margin-top: 6px; }
   .qr-desc { font-size: 13px; color: var(--text-muted); margin-bottom: 14px; }
@@ -2566,9 +2878,29 @@
   .qr-url { font-size: 12px; color: var(--accent); font-family: monospace; margin-bottom: 4px; }
   .qr-status { font-size: 12px; color: var(--text-muted); }
   .muted-state { color: var(--text-muted); padding: 24px 0; font-size: 14px; }
-  .toast {
-    position: fixed; bottom: 92px; left: 50%; transform: translateX(-50%); background: var(--surface-2);
-    border: 1px solid var(--accent); color: var(--text); padding: 9px 18px; border-radius: 99px;
-    font-size: 13px; z-index: 1200; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  .toast { position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); background: var(--surface-2); border: 1px solid var(--accent); color: var(--text); padding: 9px 18px; border-radius: 99px; font-size: 13px; z-index: 1200; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); white-space: nowrap; }
+
+  .mobile-nav {
+    display: grid; grid-template-columns: repeat(5, 1fr); background: var(--surface);
+    border-top: 1px solid var(--border); padding: 6px 4px calc(8px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
   }
+  .mobile-nav button { display: flex; flex-direction: column; align-items: center; gap: 3px; color: var(--text-muted); font-size: 10.5px; padding: 4px 0; }
+  .mobile-nav button.active { color: var(--accent); }
+
+  .mobile-app .topbar { padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px; height: auto; }
+  .mobile-app .page { padding: 14px 14px 28px; }
+  .mobile-app .greeting, .mobile-app .page-title { font-size: 22px; }
+  .mobile-app .hero { flex-direction: column; align-items: flex-start; gap: 12px; }
+  .mobile-app .hero-art { width: 130px; height: 130px; }
+  .mobile-app .hero-info h1 { font-size: 24px; }
+  .mobile-app .card-row { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
+  .mobile-app .track-head, .mobile-app .track-row { grid-template-columns: 26px 1fr 110px; gap: 8px; padding: 8px 6px; }
+  .mobile-app .track-head span:nth-child(3), .mobile-app .row-album { display: none; }
+  .mobile-app .player-bar { height: auto; padding: 8px 12px; grid-template-columns: 1fr auto; gap: 8px; }
+  .mobile-app .pb-right, .mobile-app .progress-row { display: none; }
+  .mobile-app .pb-center { align-items: flex-end; }
+  .np-overlay.mobile-np { inset: 0; padding: calc(14px + env(safe-area-inset-top, 0px)) 18px calc(20px + env(safe-area-inset-bottom, 0px)); }
+  .np-overlay.mobile-np .np-grid { grid-template-columns: 1fr; gap: 16px; }
+  .np-overlay.mobile-np .np-art { width: 240px; height: 240px; }
+  .toast.mobile-toast { bottom: 140px; }
 </style>

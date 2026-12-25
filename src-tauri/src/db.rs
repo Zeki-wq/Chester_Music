@@ -1,6 +1,6 @@
 use crate::models::{AppSettings, DownloadedTrack, Playlist, Track};
 use rusqlite::{params, Connection};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct Database {
@@ -14,7 +14,7 @@ impl Database {
         std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
         let db_path = base_dir.join("chester.db");
 
-        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -81,10 +81,72 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
             downloads_dir,
-        })
+        };
+
+        // Lossless one-time merge from legacy v3.0-v3.5 folder (%LOCALAPPDATA%\ChesterMusic)
+        if let Some(local_root) = dirs::data_local_dir() {
+            let legacy_dir = local_root.join("ChesterMusic");
+            if legacy_dir != base_dir && legacy_dir.join("chester.db").exists() {
+                db.merge_legacy_dir(&legacy_dir);
+            }
+        }
+
+        Ok(db)
+    }
+
+    fn merge_legacy_dir(&self, legacy_dir: &Path) {
+        let legacy_db = legacy_dir.join("chester.db");
+        let Some(path_str) = legacy_db.to_str() else {
+            return;
+        };
+        if let Ok(conn) = self.conn.lock() {
+            let already_migrated: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'legacy_migrated_v1')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if already_migrated {
+                return;
+            }
+
+            let escaped = path_str.replace('\'', "''");
+            if conn
+                .execute_batch(&format!("ATTACH DATABASE '{}' AS legacy;", escaped))
+                .is_ok()
+            {
+                let _ = conn.execute_batch(
+                    "
+                    INSERT OR IGNORE INTO settings SELECT * FROM legacy.settings;
+                    INSERT OR IGNORE INTO liked_tracks SELECT * FROM legacy.liked_tracks;
+                    INSERT OR IGNORE INTO history SELECT * FROM legacy.history;
+                    INSERT OR IGNORE INTO playlists SELECT * FROM legacy.playlists;
+                    INSERT OR IGNORE INTO playlist_tracks SELECT * FROM legacy.playlist_tracks;
+                    INSERT OR IGNORE INTO downloads SELECT * FROM legacy.downloads;
+                    DETACH DATABASE legacy;
+                    ",
+                );
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('legacy_migrated_v1', '1')",
+                    [],
+                );
+            }
+        }
+
+        // Also copy any downloaded audio files from legacy folder
+        let legacy_dl = legacy_dir.join("downloads");
+        if let Ok(entries) = std::fs::read_dir(&legacy_dl) {
+            for entry in entries.flatten() {
+                let dst = self.downloads_dir.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = std::fs::copy(entry.path(), &dst);
+                }
+            }
+        }
     }
 
     pub fn get_settings(&self) -> AppSettings {
@@ -127,6 +189,8 @@ impl Database {
                 album: row.get(3)?,
                 duration_sec: row.get(4)?,
                 thumbnail: row.get(5)?,
+                artist_id: None,
+                album_id: None,
             })
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
@@ -205,6 +269,8 @@ impl Database {
                 album: row.get(3)?,
                 duration_sec: row.get(4)?,
                 thumbnail: row.get(5)?,
+                artist_id: None,
+                album_id: None,
             })
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
@@ -338,6 +404,8 @@ impl Database {
                 album: row.get(3)?,
                 duration_sec: row.get(4)?,
                 thumbnail: row.get(5)?,
+                artist_id: None,
+                album_id: None,
             })
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
@@ -410,6 +478,8 @@ impl Database {
                     album: row.get(3)?,
                     duration_sec: row.get(4)?,
                     thumbnail: row.get(5)?,
+                    artist_id: None,
+                    album_id: None,
                 },
                 file_path: row.get(6)?,
                 file_size: row.get(7)?,
@@ -422,13 +492,24 @@ impl Database {
 
     pub fn get_download_path(&self, video_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT file_path FROM downloads WHERE id = ?1",
-            params![video_id],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .filter(|p| std::path::Path::new(p).exists())
+        let path: String = conn
+            .query_row(
+                "SELECT file_path FROM downloads WHERE id = ?1",
+                params![video_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if Path::new(&path).exists() {
+            return Some(path);
+        }
+        // Fallback check inside current downloads_dir (after legacy migration)
+        if let Some(fname) = Path::new(&path).file_name() {
+            let candidate = self.downloads_dir.join(fname);
+            if candidate.exists() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+        None
     }
 
     pub fn delete_download(&self, video_id: &str) -> Result<(), String> {

@@ -1,7 +1,10 @@
-use crate::models::{HomeCard, HomeSection, LyricsResult, SearchResults, StreamInfo, Track};
+use crate::models::{
+    ArtistProfile, HomeCard, HomeSection, LyricsResult, RemoteCollection, SearchResults,
+    StreamInfo, Track,
+};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -93,7 +96,6 @@ impl InnerTube {
         ]
     }
 
-    /// Fetches self-healing engine-config.json once every 12 hours (~600 bytes).
     async fn get_active_clients(&self) -> Vec<RemoteClientDef> {
         let now = chrono::Utc::now().timestamp();
         {
@@ -104,7 +106,7 @@ impl InnerTube {
         }
         if let Ok(resp) = self
             .client
-            .get("https://raw.githubusercontent.com/Zeki-wq/Ollie--musicplayer/main/engine-config.json")
+            .get("https://raw.githubusercontent.com/Zeki-wq/Chester_Music/main/engine-config.json")
             .send()
             .await
         {
@@ -170,12 +172,11 @@ impl InnerTube {
         cache.retain(|k, _| !k.starts_with(video_id));
     }
 
-    /// Shrinks YouTube/Google thumbnail URLs to save 85%+ bandwidth while keeping them sharp.
     pub fn optimize_thumbnail(url: &str, data_saver: bool) -> String {
         if url.is_empty() {
             return String::new();
         }
-        let target_px = if data_saver { 160 } else { 256 };
+        let target_px = if data_saver { 180 } else { 320 };
         if url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com") {
             if let Some(idx) = url.find('=') {
                 return format!("{}=w{}-h{}-l85-rj", &url[..idx], target_px, target_px);
@@ -206,7 +207,10 @@ impl InnerTube {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("context".to_string(), Self::web_remix_context());
         }
-        let url = format!("https://music.youtube.com/youtubei/v1/{}?prettyPrint=false", endpoint);
+        let url = format!(
+            "https://music.youtube.com/youtubei/v1/{}?prettyPrint=false",
+            endpoint
+        );
         let resp = self
             .client
             .post(&url)
@@ -226,48 +230,228 @@ impl InnerTube {
             .map_err(|e| format!("JSON parse error: {}", e))
     }
 
+    /// Rich Spotify-grade search: combines General Top Result + Songs + Videos + Artists + Albums + Playlists!
     pub async fn search(&self, query: &str, data_saver: bool) -> Result<SearchResults, String> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(SearchResults {
+                top_track: None,
+                top_artist: None,
                 tracks: vec![],
+                artists: vec![],
+                albums: vec![],
                 playlists: vec![],
             });
         }
 
-        // Songs-focused search using params for Songs ("EgWKAQIIAWoMEAMQBBAJEAoQBRAV")
-        let song_body = json!({
-            "query": q,
-            "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
-        });
-        let song_json = self.post_ytm("search", song_body).await?;
+        // Run General search + Songs search + Videos search in parallel for rich, complete results
+        // (finds official songs AND classic rap/video uploads like "Hidra Beyaz Diş"!)
+        let (gen_res, song_res, vid_res) = tokio::join!(
+            self.post_ytm("search", json!({ "query": q })),
+            self.post_ytm(
+                "search",
+                json!({ "query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV" })
+            ),
+            self.post_ytm(
+                "search",
+                json!({ "query": q, "params": "EgWKAQIQAWoMEAMQBBAJEAoQBRAV" })
+            ),
+        );
+
+        let mut top_track: Option<Track> = None;
+        let mut top_artist: Option<HomeCard> = None;
         let mut tracks = Vec::new();
-        Self::extract_tracks_recursive(&song_json, &mut tracks, data_saver);
-
-        // Fallback general search if filtered search returned nothing
-        if tracks.is_empty() {
-            let general_json = self.post_ytm("search", json!({ "query": q })).await?;
-            Self::extract_tracks_recursive(&general_json, &mut tracks, data_saver);
-        }
-
-        // Deduplicate by video ID
-        let mut seen = std::collections::HashSet::new();
-        tracks.retain(|t| seen.insert(t.id.clone()));
-
-        // Also fetch matching community/featured playlists for richer mood & search results
+        let mut artists = Vec::new();
+        let mut albums = Vec::new();
         let mut playlists = Vec::new();
-        let pl_body = json!({
-            "query": q,
-            "params": "EgeKAQQoAEABagoQAxAEEAkQChAFEBU%3D"
-        });
-        if let Ok(pl_json) = self.post_ytm("search", pl_body).await {
-            Self::extract_playlist_cards_recursive(&pl_json, &mut playlists, data_saver);
-            let mut seen_pl = std::collections::HashSet::new();
-            playlists.retain(|p| seen_pl.insert(p.id.clone()));
-            playlists.truncate(12);
+
+        if let Ok(gen_json) = gen_res {
+            Self::extract_top_card(&gen_json, &mut top_track, &mut top_artist, data_saver);
+            if let Some(ref tt) = top_track {
+                tracks.push(tt.clone());
+            }
+            Self::extract_tracks_recursive(&gen_json, &mut tracks, data_saver);
+            Self::extract_browse_cards_recursive(
+                &gen_json,
+                &mut artists,
+                &mut albums,
+                &mut playlists,
+                data_saver,
+            );
         }
 
-        Ok(SearchResults { tracks, playlists })
+        if let Ok(song_json) = song_res {
+            Self::extract_tracks_recursive(&song_json, &mut tracks, data_saver);
+        }
+
+        if let Ok(vid_json) = vid_res {
+            Self::extract_tracks_recursive(&vid_json, &mut tracks, data_saver);
+        }
+
+        let mut seen_t = HashSet::new();
+        tracks.retain(|t| seen_t.insert(t.id.clone()));
+        tracks.truncate(50);
+
+        let mut seen_a = HashSet::new();
+        artists.retain(|c| seen_a.insert(c.id.clone()));
+        artists.truncate(12);
+
+        let mut seen_al = HashSet::new();
+        albums.retain(|c| seen_al.insert(c.id.clone()));
+        albums.truncate(16);
+
+        let mut seen_p = HashSet::new();
+        playlists.retain(|c| seen_p.insert(c.id.clone()));
+        playlists.truncate(12);
+
+        Ok(SearchResults {
+            top_track,
+            top_artist,
+            tracks,
+            artists,
+            albums,
+            playlists,
+        })
+    }
+
+    pub async fn find_artist_id_by_name(&self, name: &str) -> Result<String, String> {
+        let data = self
+            .post_ytm(
+                "search",
+                json!({ "query": name, "params": "EgWKAQIgAWoMEAMQBBAJEAoQBRAV" }),
+            )
+            .await?;
+        let mut artists = Vec::new();
+        let mut dummy_a = Vec::new();
+        let mut dummy_p = Vec::new();
+        Self::extract_browse_cards_recursive(&data, &mut artists, &mut dummy_a, &mut dummy_p, true);
+        if let Some(first) = artists.first() {
+            return Ok(first.id.clone());
+        }
+        // Fallback general search
+        let gen = self.post_ytm("search", json!({ "query": name })).await?;
+        Self::extract_browse_cards_recursive(&gen, &mut artists, &mut dummy_a, &mut dummy_p, true);
+        artists
+            .first()
+            .map(|a| a.id.clone())
+            .ok_or_else(|| "Sanatçı bulunamadı".to_string())
+    }
+
+    pub async fn get_artist(
+        &self,
+        artist_id: &str,
+        data_saver: bool,
+    ) -> Result<ArtistProfile, String> {
+        let data = self
+            .post_ytm("browse", json!({ "browseId": artist_id }))
+            .await?;
+
+        let header = data
+            .pointer("/header/musicImmersiveHeaderRenderer")
+            .or_else(|| data.pointer("/header/musicVisualHeaderRenderer"))
+            .unwrap_or(&Value::Null);
+
+        let name = header
+            .pointer("/title/runs/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Sanatçı")
+            .to_string();
+
+        let description = header
+            .pointer("/description/runs/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let subscribers = header
+            .pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText/runs/0/text")
+            .or_else(|| header.pointer("/monthlyListenerCount/runs/0/text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let thumbnail = Self::find_best_thumbnail(
+            header
+                .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                .or_else(|| header.pointer("/foregroundThumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+                .unwrap_or(&Value::Null),
+            false,
+        );
+
+        let mut top_tracks = Vec::new();
+        Self::extract_tracks_recursive(&data, &mut top_tracks, data_saver);
+
+        // If the artist's "Songs" shelf has a "Show all" browseId (VLOLAK...), load full top songs list!
+        let mut song_browse_ids = Vec::new();
+        Self::find_browse_ids_with_prefix(&data, "VLOLAK", &mut song_browse_ids);
+        if top_tracks.len() < 15 {
+            if let Some(bid) = song_browse_ids.first() {
+                if let Ok(col) = self.get_collection(bid, data_saver).await {
+                    for t in col.tracks {
+                        top_tracks.push(t);
+                    }
+                }
+            }
+        }
+        let mut seen_t = HashSet::new();
+        top_tracks.retain(|t| seen_t.insert(t.id.clone()));
+        top_tracks.truncate(25);
+
+        let mut sections = Vec::new();
+        Self::extract_home_sections(&data, &mut sections, data_saver);
+
+        let mut albums = Vec::new();
+        let mut singles = Vec::new();
+        let mut related_artists = Vec::new();
+
+        for sec in sections {
+            let lower = sec.title.to_lowercase();
+            if lower.contains("albüm") || lower.contains("album") {
+                for mut item in sec.items {
+                    item.kind = "album".to_string();
+                    albums.push(item);
+                }
+            } else if lower.contains("single") || lower.contains("tekli") || lower.contains("ep") {
+                for mut item in sec.items {
+                    item.kind = "album".to_string();
+                    singles.push(item);
+                }
+            } else if lower.contains("benzer") || lower.contains("fans might") || lower.contains("ilgili") || lower.contains("sanatçı") {
+                for mut item in sec.items {
+                    if item.id.starts_with("UC") {
+                        item.kind = "artist".to_string();
+                        related_artists.push(item);
+                    }
+                }
+            } else {
+                for item in sec.items {
+                    if item.id.starts_with("MPREb_") {
+                        albums.push(HomeCard { kind: "album".into(), ..item });
+                    } else if item.id.starts_with("UC") {
+                        related_artists.push(HomeCard { kind: "artist".into(), ..item });
+                    }
+                }
+            }
+        }
+
+        let mut seen_al = HashSet::new();
+        albums.retain(|a| seen_al.insert(a.id.clone()));
+        let mut seen_si = HashSet::new();
+        singles.retain(|a| seen_si.insert(a.id.clone()));
+        let mut seen_ra = HashSet::new();
+        related_artists.retain(|a| seen_ra.insert(a.id.clone()));
+
+        Ok(ArtistProfile {
+            id: artist_id.to_string(),
+            name,
+            description,
+            subscribers,
+            thumbnail,
+            top_tracks,
+            albums,
+            singles,
+            related_artists,
+        })
     }
 
     pub async fn get_home(&self, data_saver: bool) -> Result<Vec<HomeSection>, String> {
@@ -288,30 +472,32 @@ impl InnerTube {
         Ok(sections)
     }
 
-    pub async fn get_charts(&self, data_saver: bool) -> Result<(Vec<Track>, Vec<HomeSection>), String> {
+    pub async fn get_charts(
+        &self,
+        data_saver: bool,
+    ) -> Result<(Vec<Track>, Vec<HomeSection>), String> {
         let data = self
             .post_ytm("browse", json!({ "browseId": "FEmusic_charts" }))
             .await?;
 
         let mut tracks = Vec::new();
         Self::extract_tracks_recursive(&data, &mut tracks, data_saver);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
 
         let mut sections = Vec::new();
         Self::extract_home_sections(&data, &mut sections, data_saver);
 
-        // Find full Top Songs chart playlist (VLPL...) so Haftanın Top 50 actually contains 50 tracks
         let mut chart_pl_ids = Vec::new();
         Self::find_browse_ids_with_prefix(&data, "VLPL", &mut chart_pl_ids);
         if tracks.len() < 50 {
             for bid in chart_pl_ids.iter().take(2) {
-                if let Ok((_, _, pl_tracks)) = self.get_playlist(bid, data_saver).await {
-                    if pl_tracks.len() >= 25 {
-                        tracks = pl_tracks;
+                if let Ok(col) = self.get_collection(bid, data_saver).await {
+                    if col.tracks.len() >= 25 {
+                        tracks = col.tracks;
                         break;
                     }
-                    for t in pl_tracks {
+                    for t in col.tracks {
                         if seen.insert(t.id.clone()) {
                             tracks.push(t);
                         }
@@ -325,27 +511,6 @@ impl InnerTube {
 
         tracks.truncate(50);
         Ok((tracks, sections))
-    }
-
-    fn find_browse_ids_with_prefix(val: &Value, prefix: &str, out: &mut Vec<String>) {
-        match val {
-            Value::Object(map) => {
-                if let Some(bid) = map.get("browseId").and_then(|v| v.as_str()) {
-                    if bid.starts_with(prefix) && !out.contains(&bid.to_string()) {
-                        out.push(bid.to_string());
-                    }
-                }
-                for v in map.values() {
-                    Self::find_browse_ids_with_prefix(v, prefix, out);
-                }
-            }
-            Value::Array(arr) => {
-                for v in arr {
-                    Self::find_browse_ids_with_prefix(v, prefix, out);
-                }
-            }
-            _ => {}
-        }
     }
 
     pub async fn get_new_releases(&self, data_saver: bool) -> Result<Vec<HomeSection>, String> {
@@ -365,42 +530,113 @@ impl InnerTube {
         Ok(sections)
     }
 
-    pub async fn get_playlist(
+    pub async fn get_collection(
         &self,
-        playlist_id: &str,
+        collection_id: &str,
         data_saver: bool,
-    ) -> Result<(String, String, Vec<Track>), String> {
-        let browse_id = if playlist_id.starts_with("VL") || playlist_id.starts_with("MPREb_") {
-            playlist_id.to_string()
+    ) -> Result<RemoteCollection, String> {
+        let is_album = collection_id.starts_with("MPREb_");
+        let browse_id = if collection_id.starts_with("VL") || is_album {
+            collection_id.to_string()
         } else {
-            format!("VL{}", playlist_id)
+            format!("VL{}", collection_id)
         };
 
         let data = self
             .post_ytm("browse", json!({ "browseId": browse_id }))
             .await?;
 
-        let title = data
-            .pointer("/header/musicDetailHeaderRenderer/title/runs/0/text")
-            .or_else(|| data.pointer("/header/musicResponsiveHeaderRenderer/title/runs/0/text"))
-            .or_else(|| data.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/title/runs/0/text"))
+        let header = data
+            .pointer("/header/musicDetailHeaderRenderer")
+            .or_else(|| data.pointer("/header/musicResponsiveHeaderRenderer"))
+            .or_else(|| data.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer"))
+            .unwrap_or(&Value::Null);
+
+        let title = header
+            .pointer("/title/runs/0/text")
             .and_then(|v| v.as_str())
-            .unwrap_or("Çalma Listesi")
+            .unwrap_or(if is_album { "Albüm" } else { "Çalma Listesi" })
             .to_string();
 
         let thumb = Self::find_best_thumbnail(
-            data.pointer("/header/musicDetailHeaderRenderer/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
-                .or_else(|| data.pointer("/header/musicResponsiveHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+            header
+                .pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+                .or_else(|| header.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
                 .unwrap_or(&Value::Null),
-            data_saver,
+            false,
         );
+
+        let mut subtitle = String::new();
+        let mut year = String::new();
+        let mut artist_name: Option<String> = None;
+        let mut artist_id: Option<String> = None;
+
+        if let Some(runs) = header.pointer("/straplineTextOne/runs").and_then(|v| v.as_array()) {
+            for r in runs {
+                if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
+                    if artist_name.is_none() && !t.trim().is_empty() {
+                        artist_name = Some(t.trim().to_string());
+                    }
+                }
+                if let Some(bid) = r.pointer("/navigationEndpoint/browseEndpoint/browseId").and_then(|v| v.as_str()) {
+                    if bid.starts_with("UC") {
+                        artist_id = Some(bid.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(runs) = header.pointer("/subtitle/runs").and_then(|v| v.as_array()) {
+            let parts: Vec<&str> = runs.iter().filter_map(|r| r.get("text").and_then(|v| v.as_str())).collect();
+            subtitle = parts.join("");
+            for p in &parts {
+                let pt = p.trim();
+                if pt.len() == 4 && pt.chars().all(|c| c.is_ascii_digit()) {
+                    year = pt.to_string();
+                }
+            }
+        }
 
         let mut tracks = Vec::new();
         Self::extract_tracks_recursive(&data, &mut tracks, data_saver);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
 
-        Ok((title, thumb, tracks))
+        // Fill album cover & artist name on album tracks that omit thumbnails
+        for t in &mut tracks {
+            if t.thumbnail.is_empty() {
+                t.thumbnail = Self::optimize_thumbnail(&thumb, data_saver);
+            }
+            if t.album.is_empty() && is_album {
+                t.album = title.clone();
+                t.album_id = Some(collection_id.to_string());
+            }
+            if (t.artist.is_empty() || t.artist == "Bilinmeyen Sanatçı") && artist_name.is_some() {
+                t.artist = artist_name.clone().unwrap();
+                t.artist_id = artist_id.clone();
+            }
+        }
+
+        Ok(RemoteCollection {
+            id: collection_id.to_string(),
+            title,
+            subtitle,
+            year,
+            thumbnail: thumb,
+            kind: if is_album { "album" } else { "playlist" }.to_string(),
+            artist_name,
+            artist_id,
+            tracks,
+        })
+    }
+
+    pub async fn get_playlist(
+        &self,
+        playlist_id: &str,
+        data_saver: bool,
+    ) -> Result<(String, String, Vec<Track>), String> {
+        let col = self.get_collection(playlist_id, data_saver).await?;
+        Ok((col.title, col.thumbnail, col.tracks))
     }
 
     pub async fn get_radio_queue(
@@ -421,7 +657,6 @@ impl InnerTube {
     }
 
     pub async fn get_lyrics(&self, title: &str, artist: &str, duration_sec: u64) -> LyricsResult {
-        // Fast, clean, lightweight synced lyrics from LRCLIB
         let url = format!(
             "https://lrclib.net/api/get?artist_name={}&track_name={}&duration={}",
             urlencoding::encode(artist),
@@ -456,7 +691,6 @@ impl InnerTube {
         }
     }
 
-    /// Resolves a direct audio-only stream URL with strict bitrate selection to save bandwidth.
     pub async fn resolve_stream(
         &self,
         video_id: &str,
@@ -528,18 +762,14 @@ impl InnerTube {
             let client_ua = cl.user_agent.as_str();
             let resp = req.json(&body).send().await;
 
-            let Ok(resp) = resp else {
-                continue;
-            };
-            let Ok(val) = resp.json::<Value>().await else {
-                continue;
-            };
+            let Ok(resp) = resp else { continue };
+            let Ok(val) = resp.json::<Value>().await else { continue };
 
             if let Some(formats) = val
                 .pointer("/streamingData/adaptiveFormats")
                 .and_then(|v| v.as_array())
             {
-                let mut audio_formats: Vec<(u64, String, String, Option<u64>)> = formats
+                let audio_formats: Vec<(u64, String, String, Option<u64>)> = formats
                     .iter()
                     .filter_map(|f| {
                         let mime = f.get("mimeType")?.as_str()?;
@@ -562,18 +792,16 @@ impl InnerTube {
                     .collect();
 
                 if !audio_formats.is_empty() {
-                    // Prefer audio/mp4 (AAC) for universal WebView2/WebKit/Android compatibility, fallback to all audio
                     let mp4_formats: Vec<_> = audio_formats
                         .iter()
                         .filter(|a| a.2.contains("mp4"))
                         .cloned()
                         .collect();
-                    let pool = if !mp4_formats.is_empty() {
+                    let mut pool = if !mp4_formats.is_empty() {
                         mp4_formats
                     } else {
                         audio_formats
                     };
-                    let mut pool = pool;
                     pool.sort_by_key(|a| a.0);
 
                     let chosen = match quality {
@@ -638,6 +866,131 @@ impl InnerTube {
         }
     }
 
+    fn find_browse_ids_with_prefix(val: &Value, prefix: &str, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(bid) = map.get("browseId").and_then(|v| v.as_str()) {
+                    if bid.starts_with(prefix) && !out.contains(&bid.to_string()) {
+                        out.push(bid.to_string());
+                    }
+                }
+                for v in map.values() {
+                    Self::find_browse_ids_with_prefix(v, prefix, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::find_browse_ids_with_prefix(v, prefix, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_top_card(
+        val: &Value,
+        top_track: &mut Option<Track>,
+        top_artist: &mut Option<HomeCard>,
+        data_saver: bool,
+    ) {
+        match val {
+            Value::Object(map) => {
+                if let Some(card) = map.get("musicCardShelfRenderer") {
+                    let title = card
+                        .pointer("/title/runs/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let thumb = Self::find_best_thumbnail(
+                        card.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                            .unwrap_or(&Value::Null),
+                        data_saver,
+                    );
+
+                    if let Some(vid) = card
+                        .pointer("/title/runs/0/navigationEndpoint/watchEndpoint/videoId")
+                        .or_else(|| card.pointer("/onTap/watchEndpoint/videoId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let mut artist = String::new();
+                        let mut artist_id = None;
+                        let mut duration_sec = 0u64;
+                        if let Some(runs) = card.pointer("/subtitle/runs").and_then(|v| v.as_array()) {
+                            for r in runs {
+                                if let Some(bid) = r
+                                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                                    .and_then(|v| v.as_str())
+                                {
+                                    if bid.starts_with("UC") {
+                                        artist_id = Some(bid.to_string());
+                                        if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
+                                            artist = t.trim().to_string();
+                                        }
+                                    }
+                                }
+                                if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
+                                    let tr = t.trim();
+                                    if tr.contains(':') && tr.chars().all(|c| c.is_ascii_digit() || c == ':') {
+                                        duration_sec = Self::parse_duration_text(tr);
+                                    } else if artist.is_empty()
+                                        && !tr.is_empty()
+                                        && tr != "•"
+                                        && tr != "Şarkı"
+                                        && tr != "Song"
+                                        && tr != "Video"
+                                    {
+                                        artist = tr.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        *top_track = Some(Track {
+                            id: vid.to_string(),
+                            title,
+                            artist: if artist.is_empty() { "Bilinmeyen Sanatçı".into() } else { artist },
+                            album: String::new(),
+                            duration_sec,
+                            thumbnail: thumb,
+                            artist_id,
+                            album_id: None,
+                        });
+                    } else if let Some(bid) = card
+                        .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                    {
+                        if bid.starts_with("UC") {
+                            let sub = card
+                                .pointer("/subtitle/runs")
+                                .and_then(|v| v.as_array())
+                                .map(|runs| {
+                                    runs.iter()
+                                        .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
+                                        .collect::<String>()
+                                })
+                                .unwrap_or_default();
+                            *top_artist = Some(HomeCard {
+                                id: bid.to_string(),
+                                title,
+                                subtitle: sub,
+                                thumbnail: thumb,
+                                kind: "artist".to_string(),
+                            });
+                        }
+                    }
+                }
+                for v in map.values() {
+                    Self::extract_top_card(v, top_track, top_artist, data_saver);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::extract_top_card(v, top_track, top_artist, data_saver);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn extract_tracks_recursive(val: &Value, out: &mut Vec<Track>, data_saver: bool) {
         match val {
             Value::Object(map) => {
@@ -674,33 +1027,67 @@ impl InnerTube {
             .to_string();
 
         let mut artist = String::new();
+        let mut artist_id: Option<String> = None;
         let mut album = String::new();
+        let mut album_id: Option<String> = None;
         let mut duration_sec = 0u64;
 
-        if let Some(runs) = item
-            .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
-            .and_then(|v| v.as_array())
-        {
-            let mut text_parts: Vec<String> = Vec::new();
-            for r in runs {
-                if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
-                    let trimmed = t.trim();
-                    if trimmed.is_empty() || trimmed == "•" || trimmed == "·" || trimmed == "," || trimmed == "&" {
-                        continue;
-                    }
-                    if trimmed.contains(':') && trimmed.chars().all(|c| c.is_ascii_digit() || c == ':') {
-                        duration_sec = Self::parse_duration_text(trimmed);
-                    } else if trimmed != "Song" && trimmed != "Şarkı" && trimmed != "Video" && !trimmed.contains("views") && !trimmed.contains("görüntüleme") && !trimmed.contains("plays") && !trimmed.contains("dinleme") {
-                        text_parts.push(trimmed.to_string());
+        let mut text_parts: Vec<String> = Vec::new();
+        if let Some(cols) = item.get("flexColumns").and_then(|v| v.as_array()) {
+            for col in cols.iter().skip(1) {
+                if let Some(runs) = col
+                    .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                    .and_then(|v| v.as_array())
+                {
+                    for r in runs {
+                        let txt = r.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if let Some(bid) = r
+                            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                            .and_then(|v| v.as_str())
+                        {
+                            if bid.starts_with("UC") && artist_id.is_none() {
+                                artist_id = Some(bid.to_string());
+                                if !txt.is_empty() {
+                                    artist = txt.to_string();
+                                }
+                                continue;
+                            } else if bid.starts_with("MPREb_") && album_id.is_none() {
+                                album_id = Some(bid.to_string());
+                                if !txt.is_empty() {
+                                    album = txt.to_string();
+                                }
+                                continue;
+                            }
+                        }
+
+                        if txt.is_empty() || txt == "•" || txt == "·" || txt == "," || txt == "&" {
+                            continue;
+                        }
+                        if txt.contains(':') && txt.chars().all(|c| c.is_ascii_digit() || c == ':') {
+                            duration_sec = Self::parse_duration_text(txt);
+                        } else if txt != "Song"
+                            && txt != "Şarkı"
+                            && txt != "Video"
+                            && !txt.contains("views")
+                            && !txt.contains("görüntüleme")
+                            && !txt.contains("plays")
+                            && !txt.contains("dinleme")
+                            && !txt.contains("izlenme")
+                        {
+                            text_parts.push(txt.to_string());
+                        }
                     }
                 }
             }
+        }
+
+        if artist.is_empty() {
             if let Some(a) = text_parts.first() {
                 artist = a.clone();
             }
-            if text_parts.len() > 1 {
-                album = text_parts[1].clone();
-            }
+        }
+        if album.is_empty() && text_parts.len() > 1 {
+            album = text_parts[1].clone();
         }
 
         if duration_sec == 0 {
@@ -725,6 +1112,8 @@ impl InnerTube {
             album,
             duration_sec,
             thumbnail,
+            artist_id,
+            album_id,
         })
     }
 
@@ -743,6 +1132,11 @@ impl InnerTube {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Bilinmeyen Sanatçı")
                             .to_string();
+                        let artist_id = pvr
+                            .pointer("/shortBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.starts_with("UC"))
+                            .map(|s| s.to_string());
                         let dur = pvr
                             .pointer("/lengthText/runs/0/text")
                             .and_then(|v| v.as_str())
@@ -759,6 +1153,8 @@ impl InnerTube {
                             album: String::new(),
                             duration_sec: dur,
                             thumbnail,
+                            artist_id,
+                            album_id: None,
                         });
                     }
                 }
@@ -769,6 +1165,82 @@ impl InnerTube {
             Value::Array(arr) => {
                 for v in arr {
                     Self::extract_playlist_panel_tracks(v, out, data_saver);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_browse_cards_recursive(
+        val: &Value,
+        artists: &mut Vec<HomeCard>,
+        albums: &mut Vec<HomeCard>,
+        playlists: &mut Vec<HomeCard>,
+        data_saver: bool,
+    ) {
+        match val {
+            Value::Object(map) => {
+                if let Some(mrlir) = map.get("musicResponsiveListItemRenderer") {
+                    if let Some(bid) = mrlir
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                    {
+                        let title = mrlir
+                            .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let subtitle = mrlir
+                            .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                            .and_then(|v| v.as_array())
+                            .map(|runs| {
+                                runs.iter()
+                                    .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                    .collect::<String>()
+                            })
+                            .unwrap_or_default();
+                        let thumbnail = Self::find_best_thumbnail(
+                            mrlir
+                                .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                                .unwrap_or(&Value::Null),
+                            data_saver,
+                        );
+                        if !title.is_empty() {
+                            if bid.starts_with("UC") {
+                                artists.push(HomeCard {
+                                    id: bid.to_string(),
+                                    title,
+                                    subtitle,
+                                    thumbnail,
+                                    kind: "artist".to_string(),
+                                });
+                            } else if bid.starts_with("MPREb_") {
+                                albums.push(HomeCard {
+                                    id: bid.to_string(),
+                                    title,
+                                    subtitle,
+                                    thumbnail,
+                                    kind: "album".to_string(),
+                                });
+                            } else if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK") {
+                                playlists.push(HomeCard {
+                                    id: bid.to_string(),
+                                    title,
+                                    subtitle,
+                                    thumbnail,
+                                    kind: "playlist".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                for v in map.values() {
+                    Self::extract_browse_cards_recursive(v, artists, albums, playlists, data_saver);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::extract_browse_cards_recursive(v, artists, albums, playlists, data_saver);
                 }
             }
             _ => {}
@@ -806,7 +1278,7 @@ impl InnerTube {
                         }
                     }
 
-                    if !items.is_empty() && out.len() < 12 {
+                    if !items.is_empty() && out.len() < 14 {
                         out.push(HomeSection { title, items });
                     }
                 }
@@ -817,57 +1289,6 @@ impl InnerTube {
             Value::Array(arr) => {
                 for v in arr {
                     Self::extract_home_sections(v, out, data_saver);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn extract_playlist_cards_recursive(val: &Value, out: &mut Vec<HomeCard>, data_saver: bool) {
-        match val {
-            Value::Object(map) => {
-                if let Some(mrlir) = map.get("musicResponsiveListItemRenderer") {
-                    if let Some(bid) = mrlir
-                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                        .and_then(|v| v.as_str())
-                    {
-                        if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK") || bid.starts_with("MPREb_") {
-                            let title = mrlir
-                                .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Çalma Listesi")
-                                .to_string();
-                            let subtitle = mrlir
-                                .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
-                                .and_then(|v| v.as_array())
-                                .map(|runs| {
-                                    runs.iter()
-                                        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
-                                        .collect::<String>()
-                                })
-                                .unwrap_or_default();
-                            let thumbnail = Self::find_best_thumbnail(
-                                mrlir.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                                    .unwrap_or(&Value::Null),
-                                data_saver,
-                            );
-                            out.push(HomeCard {
-                                id: bid.to_string(),
-                                title,
-                                subtitle,
-                                thumbnail,
-                                kind: "playlist".to_string(),
-                            });
-                        }
-                    }
-                }
-                for v in map.values() {
-                    Self::extract_playlist_cards_recursive(v, out, data_saver);
-                }
-            }
-            Value::Array(arr) => {
-                for v in arr {
-                    Self::extract_playlist_cards_recursive(v, out, data_saver);
                 }
             }
             _ => {}
@@ -913,7 +1334,25 @@ impl InnerTube {
             .pointer("/navigationEndpoint/browseEndpoint/browseId")
             .and_then(|v| v.as_str())
         {
-            if bid.starts_with("VL") || bid.starts_with("MPREb_") || bid.starts_with("PL") || bid.starts_with("RDCLAK") {
+            if bid.starts_with("UC") {
+                return Some(HomeCard {
+                    id: bid.to_string(),
+                    title,
+                    subtitle,
+                    thumbnail,
+                    kind: "artist".to_string(),
+                });
+            }
+            if bid.starts_with("MPREb_") {
+                return Some(HomeCard {
+                    id: bid.to_string(),
+                    title,
+                    subtitle,
+                    thumbnail,
+                    kind: "album".to_string(),
+                });
+            }
+            if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK") {
                 return Some(HomeCard {
                     id: bid.to_string(),
                     title,

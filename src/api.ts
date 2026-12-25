@@ -1,11 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  ArtistProfile,
   DeviceLinkInfo,
   DownloadedTrack,
   HomeSection,
   LyricsResult,
   Playlist,
+  RemoteCollection,
   SearchResults,
   Track,
   UpdateCheckResult,
@@ -13,10 +15,15 @@ import type {
 
 export const api = {
   getServerPort: () => invoke<number>("get_server_port"),
+  getPlatform: () => invoke<string>("get_platform"),
   searchMusic: (query: string) => invoke<SearchResults>("search_music", { query }),
   getHome: () => invoke<HomeSection[]>("get_home"),
   getCharts: () => invoke<[Track[], HomeSection[]]>("get_charts"),
   getNewReleases: () => invoke<HomeSection[]>("get_new_releases"),
+  getArtist: (artistId: string) => invoke<ArtistProfile>("get_artist", { artistId }),
+  findArtistId: (name: string) => invoke<string>("find_artist_id", { name }),
+  getCollection: (collectionId: string) =>
+    invoke<RemoteCollection>("get_collection", { collectionId }),
   getRemotePlaylist: (playlistId: string) =>
     invoke<[string, string, Track[]]>("get_remote_playlist", { playlistId }),
   getRadioQueue: (videoId: string) => invoke<Track[]>("get_radio_queue", { videoId }),

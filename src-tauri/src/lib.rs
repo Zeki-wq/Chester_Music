@@ -392,9 +392,13 @@ pub fn run() {
                 let quit_i = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show_i, &toggle_i, &next_i, &quit_i])?;
 
-                let _tray = TrayIconBuilder::new()
+                let mut tray_builder = TrayIconBuilder::new()
                     .menu(&menu)
-                    .tooltip("Chester Music")
+                    .tooltip("Chester Music");
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _tray = tray_builder
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
                             if let Some(w) = app.get_webview_window("main") {

@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 pub struct InnerTube {
     client: Client,
     stream_cache: Arc<RwLock<HashMap<String, (StreamInfo, i64)>>>,
+    visitor_data: Arc<RwLock<(String, i64)>>,
 }
 
 impl InnerTube {
@@ -24,11 +25,55 @@ impl InnerTube {
         Self {
             client,
             stream_cache: Arc::new(RwLock::new(HashMap::new())),
+            visitor_data: Arc::new(RwLock::new((String::new(), 0))),
         }
+    }
+
+    async fn get_visitor_data(&self) -> String {
+        let now = chrono::Utc::now().timestamp();
+        {
+            let guard = self.visitor_data.read().await;
+            if !guard.0.is_empty() && guard.1 > now {
+                return guard.0.clone();
+            }
+        }
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250201.00.00"
+                }
+            }
+        });
+        if let Ok(resp) = self
+            .client
+            .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(vd) = val
+                    .pointer("/responseContext/visitorData")
+                    .and_then(|v| v.as_str())
+                {
+                    let mut guard = self.visitor_data.write().await;
+                    *guard = (vd.to_string(), now + 1800);
+                    return vd.to_string();
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn http_client(&self) -> &Client {
         &self.client
+    }
+
+    pub async fn invalidate_stream(&self, video_id: &str) {
+        let mut cache = self.stream_cache.write().await;
+        cache.retain(|k, _| !k.starts_with(video_id));
     }
 
     /// Shrinks YouTube/Google thumbnail URLs to save 85%+ bandwidth while keeping them sharp.
@@ -162,18 +207,23 @@ impl InnerTube {
         let mut sections = Vec::new();
         Self::extract_home_sections(&data, &mut sections, data_saver);
 
-        // If charts page had playlist links (like "Top 100 Songs Turkey") instead of inline tracks, load the first chart playlist
-        if tracks.len() < 10 {
-            if let Some(chart_pl) = sections
-                .iter()
-                .flat_map(|s| s.items.iter())
-                .find(|c| c.kind == "playlist")
-            {
-                if let Ok((_, _, pl_tracks)) = self.get_playlist(&chart_pl.id, data_saver).await {
+        // Find full Top Songs chart playlist (VLPL...) so Haftanın Top 50 actually contains 50 tracks
+        let mut chart_pl_ids = Vec::new();
+        Self::find_browse_ids_with_prefix(&data, "VLPL", &mut chart_pl_ids);
+        if tracks.len() < 50 {
+            for bid in chart_pl_ids.iter().take(2) {
+                if let Ok((_, _, pl_tracks)) = self.get_playlist(bid, data_saver).await {
+                    if pl_tracks.len() >= 25 {
+                        tracks = pl_tracks;
+                        break;
+                    }
                     for t in pl_tracks {
                         if seen.insert(t.id.clone()) {
                             tracks.push(t);
                         }
+                    }
+                    if tracks.len() >= 50 {
+                        break;
                     }
                 }
             }
@@ -181,6 +231,27 @@ impl InnerTube {
 
         tracks.truncate(50);
         Ok((tracks, sections))
+    }
+
+    fn find_browse_ids_with_prefix(val: &Value, prefix: &str, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(bid) = map.get("browseId").and_then(|v| v.as_str()) {
+                    if bid.starts_with(prefix) && !out.contains(&bid.to_string()) {
+                        out.push(bid.to_string());
+                    }
+                }
+                for v in map.values() {
+                    Self::find_browse_ids_with_prefix(v, prefix, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::find_browse_ids_with_prefix(v, prefix, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub async fn get_new_releases(&self, data_saver: bool) -> Result<Vec<HomeSection>, String> {
@@ -308,45 +379,61 @@ impl InnerTube {
             }
         }
 
-        // Try ANDROID_VR first with exact matching User-Agent (returns direct, unencrypted audio streams)
-        let clients: [(Value, &str); 3] = [
-            (
-                json!({
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": "1.60.19",
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "androidSdkVersion": 32,
-                    "hl": "tr",
-                    "gl": "TR"
-                }),
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            ),
+        let vd = self.get_visitor_data().await;
+
+        // Proven working InnerTube clients with fresh visitorData + matching User-Agent & Client-Name headers
+        let clients: [(Value, &str, &str, &str); 3] = [
             (
                 json!({
                     "clientName": "IOS",
-                    "clientVersion": "19.45.4",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
                     "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
                     "hl": "tr",
-                    "gl": "TR"
+                    "gl": "TR",
+                    "visitorData": vd
                 }),
-                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                "5",
+                "20.10.4",
             ),
             (
                 json!({
-                    "clientName": "ANDROID_MUSIC",
-                    "clientVersion": "7.21.50",
-                    "androidSdkVersion": 33,
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "androidSdkVersion": 30,
                     "hl": "tr",
-                    "gl": "TR"
+                    "gl": "TR",
+                    "visitorData": vd
                 }),
-                "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 13) gzip",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+                "3",
+                "20.10.38",
+            ),
+            (
+                json!({
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.71.26",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "tr",
+                    "gl": "TR",
+                    "visitorData": vd
+                }),
+                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "28",
+                "1.71.26",
             ),
         ];
 
         let mut last_err = String::from("Ses akışı bulunamadı");
 
-        for (client_ctx, client_ua) in clients {
+        for (client_ctx, client_ua, client_id, client_ver) in clients {
             let body = json!({
                 "videoId": video_id,
                 "contentCheckOk": true,
@@ -356,14 +443,17 @@ impl InnerTube {
                 }
             });
 
-            let resp = self
+            let mut req = self
                 .client
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
                 .header("User-Agent", client_ua)
-                .json(&body)
-                .send()
-                .await;
+                .header("X-YouTube-Client-Name", client_id)
+                .header("X-YouTube-Client-Version", client_ver);
+            if !vd.is_empty() {
+                req = req.header("X-Goog-Visitor-Id", &vd);
+            }
+            let resp = req.json(&body).send().await;
 
             let Ok(resp) = resp else {
                 continue;

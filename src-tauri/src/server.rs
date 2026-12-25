@@ -189,36 +189,44 @@ async fn stream_audio(
         }
     }
 
-    // 2) Otherwise stream from YouTube with matching client User-Agent
+    // 2) Otherwise stream from YouTube with matching client User-Agent (auto-retry once on 403)
     let quality = q.quality.unwrap_or_else(|| "normal".to_string());
-    let stream_info = match state.yt.resolve_stream(&video_id, &quality).await {
-        Ok(info) => info,
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Body::from(format!("Stream error: {}", e)))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    let mut attempt = 0;
+    let (stream_info, upstream) = loop {
+        let info = match state.yt.resolve_stream(&video_id, &quality).await {
+            Ok(info) => info,
+            Err(e) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from(format!("Stream error: {}", e)))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            }
+        };
+
+        let mut req = state
+            .yt
+            .http_client()
+            .get(&info.stream_url)
+            .header(header::USER_AGENT, &info.user_agent);
+        if let Some(range) = headers.get(header::RANGE) {
+            req = req.header(header::RANGE, range);
         }
-    };
 
-    let mut req = state
-        .yt
-        .http_client()
-        .get(&stream_info.stream_url)
-        .header(header::USER_AGENT, &stream_info.user_agent);
-    if let Some(range) = headers.get(header::RANGE) {
-        req = req.header(header::RANGE, range);
-    }
-
-    let upstream = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Body::from(format!("Upstream error: {}", e)))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+        match req.send().await {
+            Ok(r) if (r.status().as_u16() == 403 || r.status().as_u16() == 410) && attempt == 0 => {
+                state.yt.invalidate_stream(&video_id).await;
+                attempt += 1;
+                continue;
+            }
+            Ok(r) => break (info, r),
+            Err(e) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from(format!("Upstream error: {}", e)))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            }
         }
     };
 

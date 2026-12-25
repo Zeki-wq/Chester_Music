@@ -3,6 +3,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { listen } from "@tauri-apps/api/event";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
   import {
     Home,
     Search,
@@ -259,6 +260,17 @@
     eqFilters.forEach((f, idx) => {
       f.gain.value = s.eqEnabled ? s.eqBands[idx] ?? 0 : 0;
     });
+  }
+
+  async function toggleAutoStart(enabled: boolean) {
+    try {
+      if (enabled) await enableAutostart();
+      else await disableAutostart();
+      await saveSettingsNow({ ...settings, autoStart: enabled });
+      showToast(enabled ? "Otomatik başlatma açıldı" : "Otomatik başlatma kapatıldı");
+    } catch {
+      showToast("Otomatik başlatma değiştirilemedi");
+    }
   }
 
   async function saveSettingsNow(next: AppSettings) {
@@ -704,6 +716,9 @@
     });
 
     const loadedSettings = await api.getSettings();
+    try {
+      loadedSettings.autoStart = await isAutostartEnabled();
+    } catch {}
     settings = loadedSettings;
     volume = loadedSettings.volume ?? 0.8;
     applyTheme(loadedSettings);
@@ -1170,14 +1185,14 @@
           </div>
 
           {#if discoverLoading}
-            <div class="muted-state">Güncel listeler YouTube Music'ten çekiliyor...</div>
+            <div class="muted-state">Listeler yükleniyor...</div>
           {:else if discoverTab === "top50"}
             <div class="hero">
               <div class="hero-art liked-hero"><TrendingUp size={48} /></div>
               <div class="hero-info">
-                <span class="hero-tag">CANLI GÜNCEL LİSTE</span>
+                <span class="hero-tag">LİSTELER</span>
                 <h1>Haftanın Top 50</h1>
-                <p>{chartTracks.length} şarkı • YouTube Music üzerinden otomatik güncellenir</p>
+                <p>{chartTracks.length} şarkı</p>
                 {#if chartTracks.length > 0}
                   <button class="primary-play" onclick={() => playTrack(chartTracks[0], chartTracks, 0)}>
                     <Play size={18} fill="currentColor" /> Tümünü Çal
@@ -1472,9 +1487,9 @@
           <div class="hero">
             <div class="hero-art liked-hero"><HardDriveDownload size={46} /></div>
             <div class="hero-info">
-              <span class="hero-tag">ÇEVRİMDIŞI KİTAPLIK</span>
+              <span class="hero-tag">ÇEVRİMDIŞI</span>
               <h1>İndirilenler</h1>
-              <p>{downloads.length} şarkı • {formatBytes(totalDownloadBytes)} • İnternetsiz çalar</p>
+              <p>{downloads.length} şarkı • {formatBytes(totalDownloadBytes)}</p>
               {#if downloads.length > 0}
                 <button
                   class="primary-play"
@@ -1775,21 +1790,21 @@
 
           <!-- Güncelleme Yöneticisi -->
           <div class="setting-card">
-            <h3>Güncelleme Yöneticisi</h3>
+            <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Mevcut Sürüm: Chester Music v3.3.0</div>
+                <div class="s-label">Chester Music v3.4.0</div>
                 <div class="s-sub">
                   {#if updateInfo?.hasUpdate}
                     Yeni sürüm hazır: v{updateInfo.latestVersion}
                   {:else}
-                    En güncel sürümü kullanıyorsun
+                    Güncel
                   {/if}
                 </div>
               </div>
               <div class="upd-btns">
                 <button class="ghost-btn" onclick={() => handleCheckUpdates(true)} disabled={checkingUpdate}>
-                  <RefreshCw size={14} /> {checkingUpdate ? "Kontrol ediliyor..." : "Denetle"}
+                  <RefreshCw size={14} /> {checkingUpdate ? "Denetleniyor..." : "Denetle"}
                 </button>
                 {#if updateInfo?.hasUpdate}
                   <button class="accent-btn" onclick={handleInstallUpdate} disabled={installingUpdate}>
@@ -1805,8 +1820,20 @@
             <h3>Discord ve Sistem</h3>
             <div class="setting-row">
               <div>
+                <div class="s-label">Bilgisayar açıldığında otomatik başlat</div>
+                <div class="s-sub">Windows başlangıcında Chester Music'i otomatik açar</div>
+              </div>
+              <input
+                type="checkbox"
+                class="toggle"
+                checked={settings.autoStart}
+                onchange={(e) => toggleAutoStart((e.target as HTMLInputElement).checked)}
+              />
+            </div>
+            <div class="setting-row">
+              <div>
                 <div class="s-label">Discord'da Etkinliği Göster</div>
-                <div class="s-sub">Giriş yapmadan doğrudan yerel Discord'a bağlanır</div>
+                <div class="s-sub">Dinlediğin şarkıyı Discord profilinde gösterir</div>
               </div>
               <input
                 type="checkbox"
@@ -1818,7 +1845,7 @@
             <div class="setting-row">
               <div>
                 <div class="s-label">Kapatınca Sistem Tepsisine Küçült</div>
-                <div class="s-sub">Arka planda müzik çalmaya devam eder</div>
+                <div class="s-sub">Arka planda çalmaya devam eder</div>
               </div>
               <input
                 type="checkbox"
@@ -2141,7 +2168,7 @@
         <div class="qr-url">{deviceInfo.url}</div>
         <div class="qr-status">Bağlı cihaz: {deviceInfo.connectedClients}</div>
       {:else}
-        <div class="muted-state">Yerel sunucu başlatılıyor...</div>
+        <div class="muted-state">Hazırlanıyor...</div>
       {/if}
     </div>
   </div>

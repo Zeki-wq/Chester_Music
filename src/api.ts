@@ -20,6 +20,7 @@ export const api = {
   getServerPort: () => invoke<number>("get_server_port"),
   getPlatform: () => invoke<string>("get_platform"),
   searchMusic: (query: string) => invoke<SearchResults>("search_music", { query }),
+  getSearchSuggestions: (input: string) => invoke<string[]>("get_search_suggestions", { input }),
   getHome: () => invoke<HomeSection[]>("get_home"),
   getCharts: () => invoke<[Track[], HomeSection[]]>("get_charts"),
   getNewReleases: () => invoke<HomeSection[]>("get_new_releases"),
@@ -29,7 +30,8 @@ export const api = {
     invoke<RemoteCollection>("get_collection", { collectionId }),
   getRemotePlaylist: (playlistId: string) =>
     invoke<[string, string, Track[]]>("get_remote_playlist", { playlistId }),
-  getRadioQueue: (videoId: string) => invoke<Track[]>("get_radio_queue", { videoId }),
+  getRadioQueue: (videoId: string, seedTitle?: string) =>
+    invoke<Track[]>("get_radio_queue", { videoId, seedTitle: seedTitle ?? null }),
   getLyrics: (title: string, artist: string, durationSec: number) =>
     invoke<LyricsResult>("get_lyrics", { title, artist, durationSec }),
 
@@ -47,6 +49,8 @@ export const api = {
 
   getPlaylists: () => invoke<Playlist[]>("get_playlists"),
   createPlaylist: (name: string) => invoke<Playlist>("create_playlist", { name }),
+  renamePlaylist: (playlistId: string, name: string) =>
+    invoke<void>("rename_playlist", { playlistId, name }),
   deletePlaylist: (playlistId: string) => invoke<void>("delete_playlist", { playlistId }),
   getPlaylistTracks: (playlistId: string) =>
     invoke<Track[]>("get_playlist_tracks", { playlistId }),

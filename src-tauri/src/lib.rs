@@ -61,6 +61,14 @@ async fn search_music(state: State<'_, AppState>, query: String) -> Result<Searc
 }
 
 #[tauri::command]
+async fn get_search_suggestions(
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<Vec<String>, String> {
+    state.yt.get_search_suggestions(&input).await
+}
+
+#[tauri::command]
 async fn get_home(state: State<'_, AppState>) -> Result<Vec<HomeSection>, String> {
     let settings = state.db.get_settings();
     state.yt.get_home(settings.data_saver).await
@@ -122,11 +130,12 @@ async fn get_remote_playlist(
 async fn get_radio_queue(
     state: State<'_, AppState>,
     video_id: String,
+    seed_title: Option<String>,
 ) -> Result<Vec<Track>, String> {
     let settings = state.db.get_settings();
     state
         .yt
-        .get_radio_queue(&video_id, settings.data_saver)
+        .get_radio_queue(&video_id, seed_title.as_deref(), settings.data_saver)
         .await
 }
 
@@ -203,6 +212,17 @@ fn create_playlist(state: State<'_, AppState>, name: String) -> Result<Playlist,
     let pl = state.db.create_playlist(name.trim(), "", "", None)?;
     state.trigger_library_sync();
     Ok(pl)
+}
+
+#[tauri::command]
+fn rename_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    name: String,
+) -> Result<(), String> {
+    state.db.rename_playlist(&playlist_id, &name)?;
+    state.trigger_library_sync();
+    Ok(())
 }
 
 #[tauri::command]
@@ -333,6 +353,7 @@ async fn connect_peer_address(state: State<'_, AppState>, address: String) -> Re
     } else {
         (cleaned.to_string(), CONNECT_PORT)
     };
+    state.db.save_last_peer(&format!("{}:{}", ip, port));
     srv.connect.spawn_outbound_connect(ip, port);
     Ok(())
 }
@@ -663,6 +684,7 @@ pub fn run() {
             get_server_port,
             get_platform,
             search_music,
+            get_search_suggestions,
             get_home,
             get_charts,
             get_new_releases,
@@ -682,6 +704,7 @@ pub fn run() {
             get_listening_stats,
             get_playlists,
             create_playlist,
+            rename_playlist,
             delete_playlist,
             get_playlist_tracks,
             add_tracks_to_playlist,

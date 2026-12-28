@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
@@ -34,6 +35,26 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
+
+        // Intercept Android system back button / edge-swipe gesture so it navigates cleanly
+        // inside Chester Music (closes sheets/modals/Now Playing -> previous view -> Home -> background without killing playback!)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val wv = webViewRef?.get()
+                if (wv == null) {
+                    moveTaskToBack(true)
+                    return
+                }
+                wv.evaluateJavascript(
+                    "(function(){ return window.__chesterHandleBack ? window.__chesterHandleBack() : 'exit'; })()"
+                ) { raw ->
+                    val res = raw?.trim()?.trim('"') ?: "exit"
+                    if (res != "handled") {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
     }
 
     override fun onWebViewCreate(webView: WebView) {

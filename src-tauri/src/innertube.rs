@@ -465,6 +465,11 @@ impl InnerTube {
         cache.retain(|k, _| !k.starts_with(video_id));
     }
 
+    pub async fn invalidate_visitor_data(&self) {
+        let mut guard = self.visitor_data.write().await;
+        *guard = (String::new(), 0);
+    }
+
     pub fn optimize_thumbnail(url: &str, data_saver: bool) -> String {
         if url.is_empty() {
             return String::new();
@@ -523,7 +528,156 @@ impl InnerTube {
             .map_err(|e| format!("JSON parse error: {}", e))
     }
 
-    /// Rich Spotify-grade search: combines General Top Result + Songs + Videos + Artists + Albums + Playlists!
+    /// Instant YouTube Music autocomplete suggestions as the user types.
+    pub async fn get_search_suggestions(&self, input: &str) -> Result<Vec<String>, String> {
+        let q = input.trim();
+        if q.len() < 2 {
+            return Ok(vec![]);
+        }
+        let data = self
+            .post_ytm("music/get_search_suggestions", json!({ "input": q }))
+            .await?;
+        let mut out = Vec::new();
+        Self::extract_suggestions_recursive(&data, &mut out);
+        let mut seen = HashSet::new();
+        out.retain(|s| seen.insert(s.to_lowercase()));
+        out.truncate(7);
+        Ok(out)
+    }
+
+    fn extract_suggestions_recursive(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(s) = map.get("searchSuggestionRenderer") {
+                    if let Some(runs) = s.pointer("/suggestion/runs").and_then(|v| v.as_array()) {
+                        let text: String = runs
+                            .iter()
+                            .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                            .collect();
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                }
+                for v in map.values() {
+                    Self::extract_suggestions_recursive(v, out);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    Self::extract_suggestions_recursive(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fold_search(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut last_space = true;
+        for ch in s.chars() {
+            let mapped = match ch {
+                'İ' | 'I' | 'ı' | 'î' | 'ï' | 'í' | 'ì' => 'i',
+                'Ş' | 'ş' => 's',
+                'Ğ' | 'ğ' => 'g',
+                'Ç' | 'ç' => 'c',
+                'Ö' | 'ö' | 'ó' | 'ò' | 'ô' => 'o',
+                'Ü' | 'ü' | 'ú' | 'ù' | 'û' => 'u',
+                'Â' | 'â' | 'á' | 'à' | 'ä' => 'a',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
+                _ => ' ',
+            };
+            if mapped == ' ' {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                out.push(mapped);
+                last_space = false;
+            }
+        }
+        out.trim().to_string()
+    }
+
+    fn strip_title_noise(input: &str) -> String {
+        let re_parens = Regex::new(
+            r"(?i)\s*[\(\[]\s*(feat\.?|ft\.?|with|prod\.?|official|video|audio|lyrics|hd|4k|remaster(?:ed)?|radio edit|explicit|clean|album version|single version|english subtitles?)[^\)\]]*[\)\]]",
+        )
+        .unwrap();
+        let re_dash = Regex::new(
+            r"(?i)\s*-\s*(remaster(?:ed)?(?:\s*\d{4})?|radio edit|single version|album version|explicit|bonus track|official audio|official video).*$",
+        )
+        .unwrap();
+        let s = re_parens.replace_all(input, "");
+        let s = re_dash.replace_all(&s, "");
+        s.trim().to_string()
+    }
+
+    fn score_search_track(query_folded: &str, track: &Track, source_bonus: i32) -> i32 {
+        let mut score = source_bonus;
+        let t_fold = Self::fold_search(&track.title);
+        let a_fold = Self::fold_search(&track.artist);
+        let combined = format!("{} {}", t_fold, a_fold);
+
+        let q_words: Vec<&str> = query_folded
+            .split_whitespace()
+            .filter(|w| w.len() >= 2)
+            .collect();
+
+        if !q_words.is_empty() {
+            let matched = q_words.iter().filter(|w| combined.contains(**w)).count();
+            let ratio = (matched as f32) / (q_words.len() as f32);
+            score += (ratio * 55.0) as i32;
+            if matched == q_words.len() {
+                score += 18;
+            }
+        }
+
+        if t_fold == query_folded || combined.trim() == query_folded {
+            score += 24;
+        }
+
+        // Penalize noisy fan reuploads, subtitle videos, audiobooks, karaoke unless explicitly queried
+        const NOISE: &[&str] = &[
+            "english subtitle",
+            "subtitles",
+            "kitap ozeti",
+            "sesli kitap",
+            "audiobook",
+            "reaction",
+            "tepki",
+            "karaoke",
+            "1 hour",
+            "1 saat",
+            "slowed",
+            "sped up",
+            "nightcore",
+            "8d audio",
+        ];
+        for kw in NOISE {
+            if !query_folded.contains(kw) && combined.contains(kw) {
+                score -= 45;
+            }
+        }
+
+        // Penalize suspiciously long non-music items (>18 min) unless mix/set/konser requested
+        if track.duration_sec > 1080
+            && !query_folded.contains("mix")
+            && !query_folded.contains("set")
+            && !query_folded.contains("konser")
+            && !query_folded.contains("live")
+        {
+            score -= 55;
+        }
+
+        score
+    }
+
+    /// Clean, accurate Spotify-grade search: filters podcasts/profiles, prioritizes official Songs & real Artists/Albums,
+    /// and ranks video fallbacks by relevance so classic rap/indie tracks still appear cleanly.
     pub async fn search(&self, query: &str, data_saver: bool) -> Result<SearchResults, String> {
         let q = query.trim();
         if q.is_empty() {
@@ -537,13 +691,19 @@ impl InnerTube {
             });
         }
 
-        // Run General search + Songs search + Videos search in parallel for rich, complete results
-        // (finds official songs AND classic rap/video uploads like "Hidra Beyaz Diş"!)
-        let (gen_res, song_res, vid_res) = tokio::join!(
+        let (gen_res, song_res, artist_res, album_res, vid_res) = tokio::join!(
             self.post_ytm("search", json!({ "query": q })),
             self.post_ytm(
                 "search",
                 json!({ "query": q, "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV" })
+            ),
+            self.post_ytm(
+                "search",
+                json!({ "query": q, "params": "EgWKAQIgAWoMEAMQBBAJEAoQBRAV" })
+            ),
+            self.post_ytm(
+                "search",
+                json!({ "query": q, "params": "EgWKAQIYAWoMEAMQBBAJEAoQBRAV" })
             ),
             self.post_ytm(
                 "search",
@@ -553,17 +713,42 @@ impl InnerTube {
 
         let mut top_track: Option<Track> = None;
         let mut top_artist: Option<HomeCard> = None;
-        let mut tracks = Vec::new();
+        let mut scored_tracks: Vec<(i32, usize, Track)> = Vec::new();
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut playlists = Vec::new();
 
+        let q_folded = Self::fold_search(q);
+        let mut order_seq = 0usize;
+
+        // 1) Official Songs first (highest priority, cleanest audio & metadata)
+        if let Ok(song_json) = song_res {
+            let mut s_tracks = Vec::new();
+            Self::extract_tracks_recursive(&song_json, &mut s_tracks, data_saver);
+            for (idx, t) in s_tracks.into_iter().enumerate() {
+                let rank_bonus = (20i32 - idx as i32).max(0);
+                let sc = Self::score_search_track(&q_folded, &t, 42 + rank_bonus);
+                scored_tracks.push((sc, order_seq, t));
+                order_seq += 1;
+            }
+        }
+
+        // 2) General Search (Top Result + Official Songs + Albums + Playlists + Real Artists)
         if let Ok(gen_json) = gen_res {
             Self::extract_top_card(&gen_json, &mut top_track, &mut top_artist, data_saver);
             if let Some(ref tt) = top_track {
-                tracks.push(tt.clone());
+                let sc = Self::score_search_track(&q_folded, tt, 34);
+                scored_tracks.push((sc, order_seq, tt.clone()));
+                order_seq += 1;
             }
-            Self::extract_tracks_recursive(&gen_json, &mut tracks, data_saver);
+            let mut g_tracks = Vec::new();
+            Self::extract_tracks_recursive(&gen_json, &mut g_tracks, data_saver);
+            for (idx, t) in g_tracks.into_iter().enumerate() {
+                let rank_bonus = (12i32 - idx as i32).max(0);
+                let sc = Self::score_search_track(&q_folded, &t, 24 + rank_bonus);
+                scored_tracks.push((sc, order_seq, t));
+                order_seq += 1;
+            }
             Self::extract_browse_cards_recursive(
                 &gen_json,
                 &mut artists,
@@ -573,17 +758,68 @@ impl InnerTube {
             );
         }
 
-        if let Ok(song_json) = song_res {
-            Self::extract_tracks_recursive(&song_json, &mut tracks, data_saver);
+        // 3) Dedicated Artists & Albums tabs (eliminates user profiles & fills real discographies)
+        if let Ok(artist_json) = artist_res {
+            let mut a_list = Vec::new();
+            let mut d1 = Vec::new();
+            let mut d2 = Vec::new();
+            Self::extract_browse_cards_recursive(&artist_json, &mut a_list, &mut d1, &mut d2, data_saver);
+            // Put dedicated official Artists search results first
+            a_list.extend(artists);
+            artists = a_list;
+        }
+        if let Ok(album_json) = album_res {
+            let mut al_list = Vec::new();
+            let mut d1 = Vec::new();
+            let mut d2 = Vec::new();
+            Self::extract_browse_cards_recursive(&album_json, &mut d1, &mut al_list, &mut d2, data_saver);
+            al_list.extend(albums);
+            albums = al_list;
         }
 
+        // 4) Videos fallback (catches non-album classics like "Hidra Beyaz Diş", ranked cleanly by relevance)
         if let Ok(vid_json) = vid_res {
-            Self::extract_tracks_recursive(&vid_json, &mut tracks, data_saver);
+            let mut v_tracks = Vec::new();
+            Self::extract_tracks_recursive(&vid_json, &mut v_tracks, data_saver);
+            for (idx, t) in v_tracks.into_iter().take(12).enumerate() {
+                let rank_bonus = (10i32 - idx as i32).max(0);
+                let sc = Self::score_search_track(&q_folded, &t, 12 + rank_bonus);
+                scored_tracks.push((sc, order_seq, t));
+                order_seq += 1;
+            }
         }
+
+        // Sort tracks by relevance score desc, preserving stable order for ties
+        scored_tracks.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
         let mut seen_t = HashSet::new();
-        tracks.retain(|t| seen_t.insert(t.id.clone()));
-        tracks.truncate(50);
+        let mut tracks: Vec<Track> = scored_tracks
+            .into_iter()
+            .filter(|(sc, _, _)| *sc > -10)
+            .filter_map(|(_, _, t)| if seen_t.insert(t.id.clone()) { Some(t) } else { None })
+            .take(35)
+            .collect();
+
+        // If Top Track is missing or scored much lower than our best ranked official track, promote best track!
+        if top_artist.is_none() {
+            if let Some(best) = tracks.first().cloned() {
+                let top_score = top_track
+                    .as_ref()
+                    .map(|tt| Self::score_search_track(&q_folded, tt, 28))
+                    .unwrap_or(-999);
+                let best_score = Self::score_search_track(&q_folded, &best, 42);
+                if top_track.is_none() || best_score > top_score + 10 {
+                    top_track = Some(best);
+                }
+            }
+        }
+        // Keep top_track at index 0 of tracks if present
+        if let Some(ref tt) = top_track {
+            if let Some(pos) = tracks.iter().position(|x| x.id == tt.id) {
+                let item = tracks.remove(pos);
+                tracks.insert(0, item);
+            }
+        }
 
         let mut seen_a = HashSet::new();
         artists.retain(|c| seen_a.insert(c.id.clone()));
@@ -981,25 +1217,70 @@ impl InnerTube {
     pub async fn get_radio_queue(
         &self,
         video_id: &str,
+        seed_title: Option<&str>,
         data_saver: bool,
     ) -> Result<Vec<Track>, String> {
-        let body = json!({
-            "videoId": video_id,
-            "playlistId": format!("RDAMVM{}", video_id),
-            "isAudioOnly": true
-        });
-        let data = self.post_ytm("next", body).await?;
         let mut tracks = Vec::new();
-        Self::extract_playlist_panel_tracks(&data, &mut tracks, data_saver);
-        tracks.retain(|t| t.id != video_id);
+        for pl in [format!("RDAMVM{}", video_id), format!("RD{}", video_id)] {
+            let body = json!({
+                "videoId": video_id,
+                "playlistId": pl,
+                "isAudioOnly": true
+            });
+            if let Ok(data) = self.post_ytm("next", body).await {
+                Self::extract_playlist_panel_tracks(&data, &mut tracks, data_saver);
+            }
+            if tracks.len() >= 10 {
+                break;
+            }
+        }
+
+        let seed_core = seed_title
+            .map(|s| Self::fold_search(&Self::strip_title_noise(s)))
+            .unwrap_or_default();
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_titles = HashSet::new();
+        if !seed_core.is_empty() {
+            seen_titles.insert(seed_core.clone());
+        }
+
+        tracks.retain(|t| {
+            if t.id == video_id || !seen_ids.insert(t.id.clone()) {
+                return false;
+            }
+            let core = Self::fold_search(&Self::strip_title_noise(&t.title));
+            if !seed_core.is_empty()
+                && !core.is_empty()
+                && (core == seed_core
+                    || (seed_core.len() >= 5 && core.contains(&seed_core))
+                    || (core.len() >= 5 && seed_core.contains(&core)))
+            {
+                return false;
+            }
+            if !core.is_empty() && !seen_titles.insert(core) {
+                return false;
+            }
+            true
+        });
+
+        tracks.truncate(25);
         Ok(tracks)
     }
 
     pub async fn get_lyrics(&self, title: &str, artist: &str, duration_sec: u64) -> LyricsResult {
+        let clean_title = Self::strip_title_noise(title);
+        let primary_artist = artist
+            .split([',', '&', '•', '·'])
+            .next()
+            .unwrap_or(artist)
+            .trim();
+
+        // 1) Exact match with cleaned title & primary artist
         let url = format!(
             "https://lrclib.net/api/get?artist_name={}&track_name={}&duration={}",
-            urlencoding::encode(artist),
-            urlencoding::encode(title),
+            urlencoding::encode(primary_artist),
+            urlencoding::encode(&clean_title),
             duration_sec
         );
         if let Ok(resp) = self.client.get(&url).send().await {
@@ -1008,10 +1289,12 @@ impl InnerTube {
                     let synced = val
                         .get("syncedLyrics")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
                         .map(|s| s.to_string());
                     let plain = val
                         .get("plainLyrics")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
                         .map(|s| s.to_string());
                     if synced.is_some() || plain.is_some() {
                         return LyricsResult {
@@ -1023,6 +1306,69 @@ impl InnerTube {
                 }
             }
         }
+
+        // 2) Fallback: LRCLIB search endpoint (vastly higher hit rate on Turkish & remastered tracks!)
+        let q = format!("{} {}", clean_title, primary_artist);
+        let search_url = format!("https://lrclib.net/api/search?q={}", urlencoding::encode(&q));
+        if let Ok(resp) = self.client.get(&search_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                    let best = arr.into_iter().max_by_key(|item| {
+                        let has_synced = item
+                            .get("syncedLyrics")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        let has_plain = item
+                            .get("plainLyrics")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        let mut sc: i64 = if has_synced {
+                            100
+                        } else if has_plain {
+                            50
+                        } else {
+                            -100
+                        };
+                        if duration_sec > 0 {
+                            if let Some(d) = item.get("duration").and_then(|v| v.as_f64()) {
+                                let diff = (d.round() as u64).abs_diff(duration_sec);
+                                if diff <= 6 {
+                                    sc += 30;
+                                } else if diff <= 15 {
+                                    sc += 15;
+                                } else if diff > 45 {
+                                    sc -= 40;
+                                }
+                            }
+                        }
+                        sc
+                    });
+
+                    if let Some(val) = best {
+                        let synced = val
+                            .get("syncedLyrics")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string());
+                        let plain = val
+                            .get("plainLyrics")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string());
+                        if synced.is_some() || plain.is_some() {
+                            return LyricsResult {
+                                synced,
+                                plain,
+                                source: "LRCLIB".to_string(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
         LyricsResult {
             synced: None,
             plain: None,
@@ -1035,19 +1381,22 @@ impl InnerTube {
         video_id: &str,
         quality: &str,
     ) -> Result<StreamInfo, String> {
-        self.resolve_stream_with_format(video_id, quality, false).await
+        self.resolve_stream_opts(video_id, quality, false, 0, false)
+            .await
     }
 
-    pub async fn resolve_stream_with_format(
+    pub async fn resolve_stream_opts(
         &self,
         video_id: &str,
         quality: &str,
         prefer_webm: bool,
+        skip_clients: usize,
+        force_fresh: bool,
     ) -> Result<StreamInfo, String> {
         let fmt_key = if prefer_webm { "webm" } else { "mp4" };
         let cache_key = format!("{}:{}:{}", video_id, quality, fmt_key);
         let now = chrono::Utc::now().timestamp();
-        {
+        if !force_fresh && skip_clients == 0 {
             let cache = self.stream_cache.read().await;
             if let Some((info, expires_at)) = cache.get(&cache_key) {
                 if *expires_at > now + 120 {
@@ -1056,9 +1405,19 @@ impl InnerTube {
             }
         }
 
+        if force_fresh {
+            self.invalidate_visitor_data().await;
+        }
+
         let vd = self.get_visitor_data().await;
         let cpn = format!("{}", uuid::Uuid::new_v4().simple())[..16].to_string();
-        let clients = self.get_active_clients().await;
+        let all_clients = self.get_active_clients().await;
+        let mut clients = Vec::with_capacity(all_clients.len());
+        if !all_clients.is_empty() {
+            let start = skip_clients % all_clients.len();
+            clients.extend_from_slice(&all_clients[start..]);
+            clients.extend_from_slice(&all_clients[..start]);
+        }
 
         let mut last_err = String::from("Ses akışı bulunamadı");
 
@@ -1114,78 +1473,111 @@ impl InnerTube {
             let Ok(resp) = resp else { continue };
             let Ok(val) = resp.json::<Value>().await else { continue };
 
-            if let Some(formats) = val
+            let mut audio_formats: Vec<(u64, String, String, Option<u64>)> = val
                 .pointer("/streamingData/adaptiveFormats")
                 .and_then(|v| v.as_array())
-            {
-                let audio_formats: Vec<(u64, String, String, Option<u64>)> = formats
-                    .iter()
-                    .filter_map(|f| {
-                        let mime = f.get("mimeType")?.as_str()?;
-                        if !mime.starts_with("audio/") {
-                            return None;
+                .map(|formats| {
+                    formats
+                        .iter()
+                        .filter_map(|f| {
+                            let mime = f.get("mimeType")?.as_str()?;
+                            if !mime.starts_with("audio/") {
+                                return None;
+                            }
+                            let url = f.get("url")?.as_str()?.to_string();
+                            let bitrate = f
+                                .get("averageBitrate")
+                                .or_else(|| f.get("bitrate"))
+                                .and_then(|b| b.as_u64())
+                                .unwrap_or(128_000);
+                            let content_len = f
+                                .get("contentLength")
+                                .and_then(|c| c.as_str())
+                                .and_then(|s| s.parse::<u64>().ok());
+                            let clean_mime =
+                                mime.split(';').next().unwrap_or("audio/mp4").to_string();
+                            Some((bitrate, url, clean_mime, content_len))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Fallback to progressive muxed formats if adaptiveFormats had no direct audio URLs
+            if audio_formats.is_empty() {
+                if let Some(muxed) = val.pointer("/streamingData/formats").and_then(|v| v.as_array()) {
+                    for f in muxed {
+                        if let (Some(mime), Some(url)) = (
+                            f.get("mimeType").and_then(|v| v.as_str()),
+                            f.get("url").and_then(|v| v.as_str()),
+                        ) {
+                            let bitrate = f
+                                .get("bitrate")
+                                .and_then(|b| b.as_u64())
+                                .unwrap_or(128_000);
+                            let content_len = f
+                                .get("contentLength")
+                                .and_then(|c| c.as_str())
+                                .and_then(|s| s.parse::<u64>().ok());
+                            audio_formats.push((
+                                bitrate,
+                                url.to_string(),
+                                if mime.contains("webm") {
+                                    "audio/webm".to_string()
+                                } else {
+                                    "audio/mp4".to_string()
+                                },
+                                content_len,
+                            ));
                         }
-                        let url = f.get("url")?.as_str()?.to_string();
-                        let bitrate = f
-                            .get("averageBitrate")
-                            .or_else(|| f.get("bitrate"))
-                            .and_then(|b| b.as_u64())
-                            .unwrap_or(128_000);
-                        let content_len = f
-                            .get("contentLength")
-                            .and_then(|c| c.as_str())
-                            .and_then(|s| s.parse::<u64>().ok());
-                        let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").to_string();
-                        Some((bitrate, url, clean_mime, content_len))
-                    })
-                    .collect();
-
-                if !audio_formats.is_empty() {
-                    let preferred_formats: Vec<_> = if prefer_webm {
-                        audio_formats
-                            .iter()
-                            .filter(|a| a.2.contains("webm"))
-                            .cloned()
-                            .collect()
-                    } else {
-                        audio_formats
-                            .iter()
-                            .filter(|a| a.2.contains("mp4"))
-                            .cloned()
-                            .collect()
-                    };
-                    let mut pool = if !preferred_formats.is_empty() {
-                        preferred_formats
-                    } else {
-                        audio_formats
-                    };
-                    pool.sort_by_key(|a| a.0);
-
-                    let chosen = match quality {
-                        "low" => pool.first(),
-                        "high" => pool.last(),
-                        _ => pool
-                            .iter()
-                            .find(|a| a.0 >= 96_000 && a.0 <= 160_000)
-                            .or_else(|| pool.last()),
-                    };
-
-                    if let Some((bitrate, stream_url, mime_type, content_length)) = chosen {
-                        let info = StreamInfo {
-                            video_id: video_id.to_string(),
-                            stream_url: stream_url.clone(),
-                            mime_type: mime_type.clone(),
-                            user_agent: client_ua.to_string(),
-                            bitrate: *bitrate,
-                            content_length: *content_length,
-                        };
-                        let mut cache = self.stream_cache.write().await;
-                        if cache.len() > 40 {
-                            cache.clear();
-                        }
-                        cache.insert(cache_key, (info.clone(), now + 3600 * 4));
-                        return Ok(info);
                     }
+                }
+            }
+
+            if !audio_formats.is_empty() {
+                let preferred_formats: Vec<_> = if prefer_webm {
+                    audio_formats
+                        .iter()
+                        .filter(|a| a.2.contains("webm"))
+                        .cloned()
+                        .collect()
+                } else {
+                    audio_formats
+                        .iter()
+                        .filter(|a| a.2.contains("mp4"))
+                        .cloned()
+                        .collect()
+                };
+                let mut pool = if !preferred_formats.is_empty() {
+                    preferred_formats
+                } else {
+                    audio_formats
+                };
+                pool.sort_by_key(|a| a.0);
+
+                let chosen = match quality {
+                    "low" => pool.first(),
+                    "high" => pool.last(),
+                    _ => pool
+                        .iter()
+                        .find(|a| a.0 >= 96_000 && a.0 <= 160_000)
+                        .or_else(|| pool.last()),
+                };
+
+                if let Some((bitrate, stream_url, mime_type, content_length)) = chosen {
+                    let info = StreamInfo {
+                        video_id: video_id.to_string(),
+                        stream_url: stream_url.clone(),
+                        mime_type: mime_type.clone(),
+                        user_agent: client_ua.to_string(),
+                        bitrate: *bitrate,
+                        content_length: *content_length,
+                    };
+                    let mut cache = self.stream_cache.write().await;
+                    if cache.len() > 40 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, (info.clone(), now + 3600 * 4));
+                    return Ok(info);
                 }
             } else if let Some(reason) = val
                 .pointer("/playabilityStatus/reason")
@@ -1272,8 +1664,15 @@ impl InnerTube {
                         let mut artist = String::new();
                         let mut artist_id = None;
                         let mut duration_sec = 0u64;
+                        let mut is_podcast_card = false;
                         if let Some(runs) = card.pointer("/subtitle/runs").and_then(|v| v.as_array()) {
                             for r in runs {
+                                if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
+                                    let low = t.trim().to_lowercase();
+                                    if low == "bölüm" || low == "episode" || low == "podcast" {
+                                        is_podcast_card = true;
+                                    }
+                                }
                                 if let Some(bid) = r
                                     .pointer("/navigationEndpoint/browseEndpoint/browseId")
                                     .and_then(|v| v.as_str())
@@ -1301,16 +1700,18 @@ impl InnerTube {
                                 }
                             }
                         }
-                        *top_track = Some(Track {
-                            id: vid.to_string(),
-                            title,
-                            artist: if artist.is_empty() { "Bilinmeyen Sanatçı".into() } else { artist },
-                            album: String::new(),
-                            duration_sec,
-                            thumbnail: thumb,
-                            artist_id,
-                            album_id: None,
-                        });
+                        if !is_podcast_card {
+                            *top_track = Some(Track {
+                                id: vid.to_string(),
+                                title,
+                                artist: if artist.is_empty() { "Bilinmeyen Sanatçı".into() } else { artist },
+                                album: String::new(),
+                                duration_sec,
+                                thumbnail: thumb,
+                                artist_id,
+                                album_id: None,
+                            });
+                        }
                     } else if let Some(bid) = card
                         .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
                         .and_then(|v| v.as_str())
@@ -1390,6 +1791,7 @@ impl InnerTube {
         let mut duration_sec = 0u64;
 
         let mut text_parts: Vec<String> = Vec::new();
+        let mut is_podcast = false;
         if let Some(cols) = item.get("flexColumns").and_then(|v| v.as_array()) {
             for col in cols.iter().skip(1) {
                 if let Some(runs) = col
@@ -1398,11 +1800,23 @@ impl InnerTube {
                 {
                     for r in runs {
                         let txt = r.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let low = txt.to_lowercase();
+                        if low == "bölüm"
+                            || low == "episode"
+                            || low == "podcast"
+                            || low.contains("sesli kitap")
+                            || low.contains("kitap özeti")
+                            || low.contains("audiobook")
+                        {
+                            is_podcast = true;
+                        }
                         if let Some(bid) = r
                             .pointer("/navigationEndpoint/browseEndpoint/browseId")
                             .and_then(|v| v.as_str())
                         {
-                            if bid.starts_with("UC") && artist_id.is_none() {
+                            if bid.starts_with("MPSP") {
+                                is_podcast = true;
+                            } else if bid.starts_with("UC") && artist_id.is_none() {
                                 artist_id = Some(bid.to_string());
                                 if !txt.is_empty() {
                                     artist = txt.to_string();
@@ -1436,6 +1850,10 @@ impl InnerTube {
                     }
                 }
             }
+        }
+
+        if is_podcast {
+            return None;
         }
 
         if artist.is_empty() {
@@ -1563,14 +1981,21 @@ impl InnerTube {
                             data_saver,
                         );
                         if !title.is_empty() {
+                            let sub_low = subtitle.to_lowercase();
                             if bid.starts_with("UC") {
-                                artists.push(HomeCard {
-                                    id: bid.to_string(),
-                                    title,
-                                    subtitle,
-                                    thumbnail,
-                                    kind: "artist".to_string(),
-                                });
+                                // Filter out ordinary YouTube user profiles (`Profil • @...`) so only real Artists appear!
+                                if !sub_low.contains("profil")
+                                    && !sub_low.contains("profile")
+                                    && !subtitle.contains('@')
+                                {
+                                    artists.push(HomeCard {
+                                        id: bid.to_string(),
+                                        title,
+                                        subtitle,
+                                        thumbnail,
+                                        kind: "artist".to_string(),
+                                    });
+                                }
                             } else if bid.starts_with("MPREb_") {
                                 albums.push(HomeCard {
                                     id: bid.to_string(),
@@ -1579,7 +2004,9 @@ impl InnerTube {
                                     thumbnail,
                                     kind: "album".to_string(),
                                 });
-                            } else if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK") {
+                            } else if (bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RDCLAK"))
+                                && !sub_low.contains("podcast")
+                            {
                                 playlists.push(HomeCard {
                                     id: bid.to_string(),
                                     title,

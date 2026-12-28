@@ -135,6 +135,12 @@ pub struct AppSettings {
     pub profile_name: String,
     #[serde(default)]
     pub profile_avatar: String,
+    #[serde(default = "default_true")]
+    pub autoplay_radio: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_eq_preset() -> String {
@@ -148,8 +154,8 @@ fn default_eq_bands() -> [f64; 5] {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            bg_color: "#0A0B0D".to_string(),
-            accent_color: "#C9A227".to_string(),
+            bg_color: "#050608".to_string(),
+            accent_color: "#D4AF37".to_string(),
             audio_quality: "normal".to_string(),
             data_saver: true,
             discord_rpc: true,
@@ -163,6 +169,7 @@ impl Default for AppSettings {
             device_name: String::new(),
             profile_name: String::new(),
             profile_avatar: String::new(),
+            autoplay_radio: true,
         }
     }
 }

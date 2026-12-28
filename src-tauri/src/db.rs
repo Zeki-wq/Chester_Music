@@ -389,6 +389,40 @@ impl Database {
         })
     }
 
+    pub fn get_last_peer(&self) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'last_connect_peer'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn save_last_peer(&self, addr: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('last_connect_peer', ?1)",
+            params![addr.trim()],
+        );
+    }
+
+    pub fn rename_playlist(&self, playlist_id: &str, new_name: &str) -> Result<(), String> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err("Liste adı boş olamaz.".to_string());
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean, now, playlist_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp_millis();

@@ -48,6 +48,7 @@ pub struct LocalServerState {
 struct StreamQuery {
     quality: Option<String>,
     format: Option<String>,
+    retry: Option<usize>,
 }
 
 pub async fn start_local_server(
@@ -229,15 +230,27 @@ async fn stream_audio(
         }
     }
 
-    // 2) Online continuous backpressured stream (fixes Android 2-second truncated-206 cutoff!)
+    // 2) Online continuous backpressured stream (fixes Android 2-second truncated-206 cutoff & rotates clients on retry!)
     let quality = q.quality.unwrap_or_else(|| "normal".to_string());
     let prefer_webm = q.format.as_deref() == Some("webm");
+    let retry_level = q.retry.unwrap_or(0);
     let cache_key = format!(
         "{}:{}:{}",
         video_id,
         quality,
         if prefer_webm { "webm" } else { "mp4" }
     );
+
+    if retry_level > 0 {
+        state.yt.invalidate_stream(&video_id).await;
+        if retry_level >= 1 {
+            state.yt.invalidate_visitor_data().await;
+        }
+        let mut guard = state.first_chunk_cache.write().await;
+        if guard.as_ref().map(|c| c.key.starts_with(&video_id)).unwrap_or(false) {
+            *guard = None;
+        }
+    }
 
     // Fast path for HEAD probes if we know content_length from resolved StreamInfo or cache
     if is_head {
@@ -250,7 +263,7 @@ async fn stream_audio(
         }
         if let Ok(info) = state
             .yt
-            .resolve_stream_with_format(&video_id, &quality, prefer_webm)
+            .resolve_stream_opts(&video_id, &quality, prefer_webm, retry_level, retry_level > 0)
             .await
         {
             if let Some(total) = info.content_length.filter(|&t| t > 0) {
@@ -262,7 +275,9 @@ async fn stream_audio(
     }
 
     // Fast path: check 1-track first-chunk micro-cache (serves Android WebView's initial probes in 0 ms!)
-    let cached_hit: Option<FirstChunkCache> = {
+    let cached_hit: Option<FirstChunkCache> = if retry_level > 0 {
+        None
+    } else {
         let guard = state.first_chunk_cache.read().await;
         guard.as_ref().filter(|c| c.key == cache_key).cloned()
     };
@@ -292,7 +307,17 @@ async fn stream_audio(
         let c = cached_hit.unwrap();
         (c.mime, c.total, c.bytes)
     } else {
-        match fetch_youtube_chunk(&state.yt, &video_id, &quality, prefer_webm, req_start, req_end).await {
+        match fetch_youtube_chunk(
+            &state.yt,
+            &video_id,
+            &quality,
+            prefer_webm,
+            retry_level,
+            req_start,
+            req_end,
+        )
+        .await
+        {
             Ok((mime, total, data)) => {
                 if req_start == 0 && !data.is_empty() && total > 0 {
                     let mut guard = state.first_chunk_cache.write().await;
@@ -377,6 +402,7 @@ async fn stream_audio(
                 &vid_clone,
                 &qual_clone,
                 prefer_webm,
+                retry_level,
                 cursor,
                 Some(chunk_end),
             )
@@ -415,19 +441,22 @@ async fn stream_audio(
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response())
 }
 
-/// Fetch one bounded 512 KB chunk from YouTube with automatic 403/410 stream re-resolution and retry.
+/// Fetch one bounded 512 KB chunk from YouTube with automatic visitorData refresh, client rotation & retry.
 async fn fetch_youtube_chunk(
     yt: &InnerTube,
     video_id: &str,
     quality: &str,
     prefer_webm: bool,
+    base_skip: usize,
     start: u64,
     req_end: Option<u64>,
 ) -> Result<(String, u64, Bytes), (StatusCode, String)> {
-    let mut attempt = 0;
+    let mut attempt = 0usize;
     loop {
+        let skip_clients = base_skip + attempt;
+        let force_fresh = attempt > 0 || base_skip > 0;
         let info = yt
-            .resolve_stream_with_format(video_id, quality, prefer_webm)
+            .resolve_stream_opts(video_id, quality, prefer_webm, skip_clients, force_fresh)
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Stream resolve error: {}", e)))?;
 
@@ -452,8 +481,9 @@ async fn fetch_youtube_chunk(
             .await;
 
         match resp {
-            Ok(r) if (r.status().as_u16() == 403 || r.status().as_u16() == 410) && attempt < 2 => {
+            Ok(r) if (r.status().as_u16() == 403 || r.status().as_u16() == 410) && attempt < 3 => {
                 yt.invalidate_stream(video_id).await;
+                yt.invalidate_visitor_data().await;
                 attempt += 1;
                 continue;
             }

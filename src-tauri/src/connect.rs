@@ -250,6 +250,9 @@ impl ConnectHub {
                         .unwrap_or_default();
 
                     *bound_peer_id = Some(dev.id.clone());
+                    if !dev.ip.is_empty() && dev.ip != "127.0.0.1" {
+                        self.db.save_last_peer(&format!("{}:{}", dev.ip, dev.port));
+                    }
                     {
                         let mut senders = self.peer_senders.write().await;
                         senders.insert(dev.id.clone(), tx.clone());
@@ -406,8 +409,19 @@ impl ConnectHub {
         });
     }
 
-    /// Start background UDP LAN discovery (broadcast + listener) so PC & Phone pair automatically!
+    /// Start background UDP LAN discovery (broadcast + listener) + last-peer auto-reconnect!
     pub fn start_discovery(self: Arc<Self>) {
+        // 0) Try reconnecting silently to last known peer address (works even if router blocks UDP broadcast!)
+        if let Some(saved) = self.db.get_last_peer() {
+            let reconnect_hub = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if let Some((ip, p)) = saved.rsplit_once(':') {
+                    let port = p.parse::<u16>().unwrap_or(CONNECT_PORT);
+                    reconnect_hub.spawn_outbound_connect(ip.to_string(), port);
+                }
+            });
+        }
         // 1) UDP Listener on DISCOVERY_PORT (41721)
         let listener_hub = self.clone();
         tokio::spawn(async move {

@@ -94,6 +94,7 @@ export interface AppSettings {
   deviceName?: string;
   profileName?: string;
   profileAvatar?: string;
+  autoplayRadio?: boolean;
 }
 
 export interface DeviceLinkInfo {

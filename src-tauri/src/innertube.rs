@@ -1784,7 +1784,7 @@ impl InnerTube {
             .unwrap_or("Bilinmeyen Şarkı")
             .to_string();
 
-        let mut artist = String::new();
+        let mut artist_names: Vec<String> = Vec::new();
         let mut artist_id: Option<String> = None;
         let mut album = String::new();
         let mut album_id: Option<String> = None;
@@ -1816,10 +1816,12 @@ impl InnerTube {
                         {
                             if bid.starts_with("MPSP") {
                                 is_podcast = true;
-                            } else if bid.starts_with("UC") && artist_id.is_none() {
-                                artist_id = Some(bid.to_string());
-                                if !txt.is_empty() {
-                                    artist = txt.to_string();
+                            } else if bid.starts_with("UC") {
+                                if artist_id.is_none() {
+                                    artist_id = Some(bid.to_string());
+                                }
+                                if !txt.is_empty() && !artist_names.iter().any(|x| x == txt) {
+                                    artist_names.push(txt.to_string());
                                 }
                                 continue;
                             } else if bid.starts_with("MPREb_") && album_id.is_none() {
@@ -1831,7 +1833,14 @@ impl InnerTube {
                             }
                         }
 
-                        if txt.is_empty() || txt == "•" || txt == "·" || txt == "," || txt == "&" {
+                        if txt.is_empty()
+                            || txt == "•"
+                            || txt == "·"
+                            || txt == ","
+                            || txt == "&"
+                            || low == "ve"
+                            || low == "and"
+                        {
                             continue;
                         }
                         if txt.contains(':') && txt.chars().all(|c| c.is_ascii_digit() || c == ':') {
@@ -1856,6 +1865,7 @@ impl InnerTube {
             return None;
         }
 
+        let mut artist = artist_names.join(", ");
         if artist.is_empty() {
             if let Some(a) = text_parts.first() {
                 artist = a.clone();

@@ -3491,7 +3491,7 @@
             <h3>Güncellemeler</h3>
             <div class="setting-row">
               <div>
-                <div class="s-label">Chester Music v4.2.0</div>
+                <div class="s-label">Chester Music v4.2.1</div>
                 <div class="s-sub">{updateInfo?.hasUpdate ? `Yeni sürüm hazır: v${updateInfo.latestVersion}` : "Güncel"}</div>
               </div>
               <div class="upd-btns">
@@ -4387,12 +4387,16 @@
   /* MAIN STAGE */
   .main-stage {
     flex: 1; min-width: 0; overflow-y: auto;
-    background: linear-gradient(180deg, var(--page-tint, var(--accent-dim)) 0%, var(--panel) 280px);
+    background-color: var(--panel);
+    background-image: linear-gradient(180deg, var(--page-tint, var(--accent-dim)) 0%, transparent 280px);
   }
   .mobile-app .main-stage {
     border-radius: 0;
-    background: linear-gradient(180deg, var(--page-tint, var(--accent-dim)) 0%, var(--bg) 230px);
+    background-color: var(--bg);
+    background-image: linear-gradient(180deg, var(--page-tint, var(--accent-dim)) 0%, transparent 230px);
+    scrollbar-width: none;
   }
+  .mobile-app .main-stage::-webkit-scrollbar { display: none; }
   .page { padding: 24px 28px 48px; max-width: 1400px; min-height: 100%; }
 
   .home-top { display: flex; flex-direction: column; gap: 14px; margin-bottom: 22px; }
@@ -4673,7 +4677,8 @@
   /* ==================== FULL-SCREEN GRADIENT NOW PLAYING ==================== */
   .np-sheet {
     position: fixed; inset: 0 0 82px 0; z-index: 700;
-    background: linear-gradient(180deg, var(--np-tint, var(--accent-dim)) 0%, #090a0d 55%, #050608 100%);
+    background-color: #090a0d;
+    background-image: linear-gradient(180deg, var(--np-tint, var(--accent-dim)) 0%, rgba(9, 10, 13, 0) 58%);
     display: flex; flex-direction: column; padding: 20px 36px 24px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
@@ -4958,7 +4963,8 @@
     position: relative; height: auto; padding: 8px 10px 10px;
     grid-template-columns: 1fr auto; gap: 8px;
     margin: 0 8px 6px; border-radius: 12px; overflow: hidden;
-    background: linear-gradient(95deg, color-mix(in srgb, var(--mini-tint, var(--accent-dim)) 80%, #1b1d24), #181a21);
+    background-color: #181a21;
+    background-image: linear-gradient(95deg, color-mix(in srgb, var(--mini-tint, var(--accent-dim)) 80%, #1b1d24), #181a21);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
   }
   .mobile-app .player-bar:not(.has-track) { display: none; }
@@ -4966,10 +4972,13 @@
   .mobile-app .pb-controls { gap: 4px; }
 
   .np-sheet.mobile-np {
-    padding: calc(12px + env(safe-area-inset-top, 0px)) 22px calc(16px + env(safe-area-inset-bottom, 0px));
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 20px calc(16px + env(safe-area-inset-bottom, 0px));
     justify-content: space-between;
   }
-  .np-body.mobile-np { grid-template-columns: 1fr; gap: 16px; align-items: center; }
+  .np-body.mobile-np { grid-template-columns: 1fr; gap: 12px; align-items: stretch; }
+  .np-body.mobile-np .np-art-col { margin: auto 0; }
+  .np-body.mobile-np .np-side-col { scrollbar-width: none; padding: 4px 0; }
+  .np-body.mobile-np .np-side-col::-webkit-scrollbar { display: none; }
   .np-sheet.mobile-np .np-cover { width: min(82vw, 310px); height: min(82vw, 310px); border-radius: 18px; margin-bottom: 24px; }
   .np-mob-transport { width: 100%; margin-top: 22px; display: flex; flex-direction: column; gap: 20px; }
   .np-scrub { display: flex; flex-direction: column; gap: 6px; }

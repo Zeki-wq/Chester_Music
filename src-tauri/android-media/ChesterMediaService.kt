@@ -13,8 +13,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -53,10 +51,6 @@ class ChesterMediaService : Service() {
 
     private var mediaSession: MediaSession? = null
     private lateinit var notificationManager: NotificationManager
-    private lateinit var audioManager: AudioManager
-    private var focusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus: Boolean = false
-    private var pausedByTransientFocus: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
 
     private val artExecutor = Executors.newSingleThreadExecutor()
@@ -74,38 +68,11 @@ class ChesterMediaService : Service() {
     private var cachedBitmap: Bitmap? = null
     private var isForeground: Boolean = false
 
+    // Pause cleanly when Bluetooth/wired headphones disconnect (does NOT interfere with WebView AudioFocus)
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && curPlaying) {
-                pausedByTransientFocus = false
                 MainActivity.dispatchMediaAction("pause")
-            }
-        }
-    }
-
-    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                hasAudioFocus = false
-                pausedByTransientFocus = false
-                if (curPlaying) MainActivity.dispatchMediaAction("pause")
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (curPlaying) {
-                    pausedByTransientFocus = true
-                    MainActivity.dispatchMediaAction("pause")
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (curPlaying) MainActivity.dispatchMediaAction("duck", 0.25)
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                hasAudioFocus = true
-                MainActivity.dispatchMediaAction("unduck")
-                if (pausedByTransientFocus) {
-                    pausedByTransientFocus = false
-                    MainActivity.dispatchMediaAction("play")
-                }
             }
         }
     }
@@ -114,7 +81,6 @@ class ChesterMediaService : Service() {
         super.onCreate()
         isRunning = true
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         ensureChannel()
 
         try {
@@ -128,15 +94,16 @@ class ChesterMediaService : Service() {
         } catch (_: Exception) {
         }
 
+        // NOTE: Do NOT call AudioManager.requestAudioFocus() here — Android WebView's Chromium
+        // audio engine manages AudioFocus natively for <audio>. Requesting focus from this Service
+        // steals focus from our own WebView and immediately pauses playback!
         val session = MediaSession(this, "ChesterMusicSession")
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() {
-                requestAudioFocus()
                 MainActivity.dispatchMediaAction("play")
             }
 
             override fun onPause() {
-                pausedByTransientFocus = false
                 MainActivity.dispatchMediaAction("pause")
             }
 
@@ -155,55 +122,12 @@ class ChesterMediaService : Service() {
             }
 
             override fun onStop() {
-                pausedByTransientFocus = false
-                abandonAudioFocus()
                 MainActivity.dispatchMediaAction("stop")
                 stopSelfCleanly()
             }
         })
         session.isActive = true
         mediaSession = session
-    }
-
-    private fun requestAudioFocus() {
-        if (hasAudioFocus) return
-        try {
-            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
-                    .build()
-                focusRequest = req
-                audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.requestAudioFocus(
-                    focusChangeListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            }
-            hasAudioFocus = granted
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        if (!hasAudioFocus) return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus(focusChangeListener)
-            }
-        } catch (_: Exception) {
-        }
-        hasAudioFocus = false
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -221,8 +145,6 @@ class ChesterMediaService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                pausedByTransientFocus = false
-                abandonAudioFocus()
                 MainActivity.dispatchMediaAction("stop")
                 stopSelfCleanly()
                 return START_NOT_STICKY
@@ -239,10 +161,6 @@ class ChesterMediaService : Service() {
                 if (title.isBlank()) {
                     stopSelfCleanly()
                     return START_NOT_STICKY
-                }
-
-                if (playing) {
-                    requestAudioFocus()
                 }
 
                 val thumbChanged = thumb != curThumbUrl
@@ -465,7 +383,6 @@ class ChesterMediaService : Service() {
     }
 
     private fun stopSelfCleanly() {
-        abandonAudioFocus()
         if (isForeground) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -489,7 +406,6 @@ class ChesterMediaService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        abandonAudioFocus()
         if (noisyReceiverRegistered) {
             try {
                 unregisterReceiver(becomingNoisyReceiver)
